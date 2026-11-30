@@ -73,7 +73,11 @@ func (c Config) designView() http.Handler {
 			reply(400, map[string]string{"error": err.Error()})
 			return
 		}
-		reply(200, map[string]any{"keys": keys})
+		runs := []Run{} // each saved case is automated right away, the same run the terminal gives it
+		for _, k := range keys {
+			runs = append(runs, c.automateSaved(k))
+		}
+		reply(200, map[string]any{"keys": keys, "runs": runs})
 	})
 	mux.HandleFunc("/api/inputs", func(w http.ResponseWriter, r *http.Request) { // the pages and every input the crawl knows
 		w.Header().Set("Content-Type", "application/json")
@@ -83,7 +87,7 @@ func (c Config) designView() http.Handler {
 			json.NewEncoder(w).Encode(map[string]string{"error": "no crawl yet: run hydra crawl first"})
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"pages": crawlPaths(cr), "inputs": inputsOfHand(cr, readEnvKeys(filepath.Join(c.Home, ".env")), loadHandOptions(c.handOptionsPath())), "sweeps": sweepsFromFile(c.crawlPath())})
+		json.NewEncoder(w).Encode(map[string]any{"pages": crawlPaths(cr), "inputs": inputsOfHand(cr, readEnvKeys(filepath.Join(c.Home, ".env")), loadHandOptions(c.handOptionsPath())), "sweeps": sweepsFromFile(c.crawlPath()), "locators": pageLocators(cr)})
 	})
 	mux.HandleFunc("/api/options", func(w http.ResponseWriter, r *http.Request) { // a person's options for a dropdown the crawl could not open
 		w.Header().Set("Content-Type", "application/json")
@@ -132,6 +136,8 @@ const designPage = `<!doctype html><html lang=en><head><meta charset=utf-8><meta
 <style>
 body{font:14px system-ui;margin:0;padding:14px;color:#1a1a1a;background:#fff}
 textarea{width:100%;min-height:110px;box-sizing:border-box;font:14px system-ui;padding:8px;border:1px solid #bbb;border-radius:6px}
+#slash{display:none;position:absolute;left:0;top:100%;z-index:5;width:min(420px,100%);max-height:240px;overflow:auto;background:#fff;color:#111;border:1px solid #888;border-radius:6px;box-shadow:0 4px 12px #0003}
+#slash div{padding:5px 10px;cursor:pointer;font:13px system-ui}#slash div:hover,#slash div.on{background:#dfe6ff}
 button{font:14px system-ui;padding:7px 14px;border-radius:6px;border:1px solid #888;background:#fff;cursor:pointer}
 button.go{background:#2857d6;border-color:#2857d6;color:#fff}button:disabled{opacity:.45;cursor:not-allowed}
 .card{border:1px solid #ccc;border-radius:8px;padding:10px 12px;margin:10px 0}
@@ -141,19 +147,19 @@ small{color:#666}ol,ul{margin:4px 0 4px 20px;padding:0}
 @media (prefers-color-scheme: dark){body{color:#eee;background:#16181d}textarea,button{background:#1f2229;color:#eee;border-color:#555}.card{border-color:#444}small,#msg{color:#aaa}}
 </style></head><body>
 <p><b>Draft test cases from a requirement</b> <small>The drafts are checked against this app's crawl; nothing is saved until you press Save.</small></p>
-<textarea id=req placeholder="Page: /Tarjetas&#10;The Tarjetas page shows the buttons &quot;Agregar&quot; and &quot;Procesar&quot;."></textarea>
+<div style="position:relative"><textarea id=req placeholder="Page: /Tarjetas&#10;The Tarjetas page shows the buttons &quot;Agregar&quot; and &quot;Procesar&quot;."></textarea><div id=slash></div></div>
 <p><button class=go id=draft onclick=draft()>Draft cases</button> <button id=save onclick=save() disabled>Save passing drafts to cases/</button></p>
-<div class=card><b>Page</b> <small>the pages the crawl knows: picking one sets the requirement's Page line</small><div><select id=pageSel onchange=pickPage()></select></div></div>
+<div class=card><b>Page</b> <small>the pages the crawl knows: picking one sets the requirement's Page line. In the requirement, type / to insert a name this page shows</small><div><select id=pageSel onchange=pickPage()></select></div></div>
 <div class=card><div id=msgBox></div><b>Inputs</b> <small>what the app shows: pick a value, or type one, then save it to .env (a name already in .env is never overwritten)</small><div id=inputsBody></div></div>
 <div id=msg></div><div id=out></div>
 <script>
 const $=id=>document.getElementById(id);
-let allInputs=[], allSweeps=[];
+let allInputs=[], allSweeps=[], allLocators={}, slashAt=-1, slashItems=[];
 async function loadInputs(){
   try{
     const r=await fetch('api/inputs'); const j=await r.json();
     if(!r.ok){$('msg').textContent=j.error;return}
-    allInputs=j.inputs; allSweeps=j.sweeps||[];
+    allInputs=j.inputs; allSweeps=j.sweeps||[]; allLocators=j.locators||{};
     const keep=$('pageSel').value; // a refresh after a save keeps the page that was picked
     $('pageSel').innerHTML='<option value="">(choose a page)</option>'+j.pages.map(p=>'<option>'+esc(p)+'</option>').join('');
     $('pageSel').value=keep;
@@ -170,10 +176,7 @@ function renderInputs(){
   $('msgBox').innerHTML=sw?'<b>'+esc(sw.control)+'</b> <small>pick a message to see only the fields it shows</small><div><select id=msgSel onchange=renderInputs()><option value="">(all fields)</option>'+sw.messages.map(m=>'<option value="'+esc(m.name)+'">'+esc(m.name)+'</option>').join('')+'</select></div>':'';
   if(sw&&$('msgSel'))$('msgSel').value=prevMsg;
   const msg=sw?prevMsg:'';
-  if(sw&&msg){
-    const want=new Set((sw.messages.find(m=>m.name===msg)||{fields:[]}).fields);
-    mine=mine.filter(i=>want.has(i.field+':'+i.name));
-  }
+  if(sw&&msg) mine=mine.filter(i=>(!i.shownWhen||i.shownWhen.includes(msg))&&!(i.hiddenWhen||[]).includes(msg));
   if(!mine.length){$('inputsBody').innerHTML='<p><small>No inputs on '+esc(page)+(msg?' for this message':'')+'.</small></p>';return}
   const groups={}, values={};
   let k=0;
@@ -231,6 +234,33 @@ async function saveVal(k){
     loadInputs();
   }catch(e){$('msg').textContent=e.message}
 }
+// typing "/" at the start of a word opens the names this page shows; what follows filters them, Enter or a click inserts one in quotes
+function hideSlash(){ slashAt=-1; $('slash').style.display='none'; }
+function showSlash(){
+  const f=$('req').value.slice(slashAt, $('req').selectionStart).toLowerCase();
+  slashItems=(allLocators[$('pageSel').value]||[]).filter(l=>l.name.toLowerCase().includes(f)).slice(0,60);
+  if(!slashItems.length){ hideSlash(); return }
+  $('slash').innerHTML=slashItems.map((l,i)=>'<div class="'+(i?'':'on')+'" onmousedown="event.preventDefault();pickSlash('+i+')">'+esc(l.role)+': '+esc(l.name)+'</div>').join('');
+  $('slash').style.display='block';
+}
+function pickSlash(i){
+  const t=$('req'), caret=t.selectionStart, txt='"'+slashItems[i].name+'"';
+  t.value=t.value.slice(0,slashAt)+txt+t.value.slice(caret);
+  t.focus(); t.selectionStart=t.selectionEnd=slashAt+txt.length; hideSlash();
+}
+$('req').addEventListener('keydown', e=>{
+  const t=$('req');
+  if(slashAt<0){
+    const prev=t.value.charAt(t.selectionStart-1);
+    if(e.key==='/' && (prev===''||/\s/.test(prev))){ e.preventDefault(); slashAt=t.selectionStart; showSlash(); }
+    return;
+  }
+  if(e.key==='Escape'){ e.preventDefault(); hideSlash(); }
+  else if(e.key==='Enter' && slashItems.length){ e.preventDefault(); pickSlash(0); }
+  else if(e.key===' ' || e.key==='Backspace' && t.selectionStart<=slashAt){ hideSlash(); }
+});
+$('req').addEventListener('input', ()=>{ if(slashAt>=0) showSlash(); });
+$('req').addEventListener('blur', ()=>setTimeout(hideSlash,150));
 function pickPage(){
   renderInputs();
   const path=$('pageSel').value; if(!path)return;
@@ -269,8 +299,27 @@ function needsHTML(needs){
   }).join('')+'</ul></div>';
 }
 async function save(){
-  if(!run)return; $('save').disabled=true;
-  try{const j=await post('api/save',{run:run}); $('msg').textContent=j.keys&&j.keys.length?'Saved to cases/: '+j.keys.join(', ')+'.':'Nothing to save: every passing draft is saved already.'}
-  catch(e){$('msg').textContent=e.message; $('save').disabled=false}
+  if(!run)return; $('save').disabled=true; $('out').innerHTML='<p><small>saving and automating the cases…</small></p>';
+  try{
+    const j=await post('api/save',{run:run});
+    if(!j.keys||!j.keys.length){ $('msg').textContent='Nothing to save: every passing draft is saved already.'; $('out').innerHTML=''; return }
+    $('msg').textContent='Saved to cases/: '+j.keys.join(', ')+'.';
+    $('out').innerHTML='<b>Automated</b>'+(j.runs||[]).map(r=>'<div>'+esc(r.key)+(r.title?' · '+esc(r.title):'')+' — <b>'+esc(r.status)+'</b>'+(r.detail&&r.detail.length?' <small>'+esc(r.detail.join(' · '))+'</small>':'')+'</div>').join('');
+  }catch(e){$('msg').textContent=e.message; $('save').disabled=false}
 }
 </script></body></html>`
+
+// automateSaved: a case saved in cases/ gets the same steps the poll gives it: read it, store it, automate it.
+func (c Config) automateSaved(key string) Run {
+	issues, err := localIssues(c.localCaseDir(), key)
+	if err == nil && len(issues) == 0 {
+		err = fmt.Errorf("cases/%s.md was not found after saving", key)
+	}
+	if err == nil {
+		_, err = c.Ingest(issues[0])
+	}
+	if err != nil {
+		return Run{Key: key, Intent: "automate", Tier: "T4-review", Status: "needs-review", Detail: []string{err.Error()}}
+	}
+	return c.Route(key, "automate")
+}

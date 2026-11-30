@@ -241,18 +241,25 @@ class Events:
 def record_options(page, el, ev):
     """--safe-clicks: open a combobox/tab just to read its options, then close it. Never selects anything."""
     loc = el["locator"]
-    try:
+    err = None
+    for _ in range(2):  # a first click can miss while the page is still settling
         try:
-            page.locator(loc).first.click(timeout=2000)
-        except Exception:  # a generated id (":R5u…:") is not a CSS selector: open it by its accessible name instead
-            page.get_by_role("combobox", name=el["name"], exact=True).first.click(timeout=2000)
-        page.wait_for_timeout(250)
-        opts = [t.strip() for t in page.get_by_role("option").all_inner_texts() if t.strip()][:40]
-        page.keyboard.press("Escape")
-        return opts
-    except Exception as e:  # a failed peek is information, not an error
-        ev.emit("note", url=page.url, text=f"could not open {loc}: {type(e).__name__}")
-        return []
+            try:
+                page.locator(loc).first.click(timeout=2000)
+            except Exception:  # a generated id (":R5u…:") is not a CSS selector: open it by its accessible name instead
+                try:
+                    page.get_by_role("combobox", name=el["name"], exact=True).first.click(timeout=2000)
+                except Exception:  # a custom dropdown whose accessible name is not its text: match the text it shows
+                    page.locator("[role=combobox]", has_text=el["name"]).first.click(timeout=2000)
+            page.wait_for_timeout(250)
+            opts = [t.strip() for t in page.get_by_role("option").all_inner_texts() if t.strip()][:40]
+            page.keyboard.press("Escape")
+            return opts
+        except Exception as e:
+            err = e
+            page.wait_for_timeout(500)
+    ev.emit("note", url=page.url, text=f"could not open {loc}: {type(err).__name__}")  # a failed peek is information, not an error
+    return []
 
 
 def annotate(els):
@@ -304,22 +311,27 @@ def open_control(page, el):
     page.get_by_label(el["name"], exact=True).first.click(timeout=2000)
 
 
-def sweep_dropdown(page, control, scan, ev):
+def sweep_dropdown(page, control, scan, ev, revealed):
     """Select each option of one dropdown, rescan the form, and record what that option changed. Only the dropdown and its
-    options are clicked: a button that sends or saves is never pressed (SEND_WORDS guards the options too)."""
+    options are clicked: a button that sends or saves is never pressed (SEND_WORDS guards the options too).
+    revealed gets, per option, the element records of the fields it added (so the page can keep them)."""
     loc = next((e for e in scan() if e["role"] == "combobox" and e["name"] == control), None)
     if loc is None:
         return None
     baseline = state_of(scan())
     opts = []
-    try:
-        open_control(page, loc)
-        page.wait_for_timeout(250)
-        opts = [t.strip() for t in page.get_by_role("option").all_inner_texts() if t.strip()][:60]
-        page.keyboard.press("Escape")
-    except Exception as e:
-        ev.emit("note", url=page.url, text=f"sweep: could not open {control}: {type(e).__name__}")
-        return None
+    for attempt in (1, 2):  # a first click can miss while the page is still settling
+        try:
+            open_control(page, loc)
+            page.wait_for_timeout(250)
+            opts = [t.strip() for t in page.get_by_role("option").all_inner_texts() if t.strip()][:60]
+            page.keyboard.press("Escape")
+            break
+        except Exception as e:
+            if attempt == 2:
+                ev.emit("note", url=page.url, text=f"sweep: could not open {control}: {type(e).__name__}")
+                return None
+            page.wait_for_timeout(500)
     result = {"control": control, "baseline": sorted(f"{r}:{n}" for (r, n) in baseline), "options": {}}
     for opt in opts:
         if SEND_WORDS.search(opt):
@@ -332,17 +344,88 @@ def sweep_dropdown(page, control, scan, ev):
         except Exception as e:
             result["options"][opt] = {"error": type(e).__name__}
             continue
-        result["options"][opt] = diff_scans(baseline, state_of(scan()))
+        now = scan()
+        result["options"][opt] = diff = diff_scans(baseline, state_of(now))
+        revealed[opt] = [e for e in now if f'{e["role"]}:{e["name"]}' in diff["adds"]]
     return result
 
 
-def try_sweep(page, specs, scan, ev):
+def try_sweep(page, specs, scan, ev, revealed):
     """The sweep for this page's dropdown, if one was asked for and it is on screen now; otherwise None."""
     for spec in specs:
         path_spec, _, control = spec.partition("=")
         if control and urlparse(page.url).path == path_spec and any(e["role"] == "combobox" and e["name"] == control for e in scan()):
-            return sweep_dropdown(page, control, scan, ev)
+            return sweep_dropdown(page, control, scan, ev, revealed)
     return None
+
+
+# buttons the crawler never presses: they start a server or a job, send or add or remove records, download, or change the theme or session
+PANEL_SKIP = re.compile(r"\b(iniciar|start|detener|stop|agregar|add|eliminar|delete|borrar|remove|subir|upload|descargar|download|"
+                        r"exportar|export|pausar|pause|salir|logout|modo|mode|tema|theme|idioma|language)\b|cerrar sesi", re.I)
+
+
+def open_panels(page, els, ev, depth=2):
+    """Open each button that reveals more of the form (Diccionario, Config, Configurar servidor, and what those open, down to
+    depth), record what appears with under_button, read its dropdowns while open, and close it again. A button that starts,
+    sends, adds, removes, downloads or changes the theme is never pressed; each one skipped is logged."""
+    seen = {(e["role"], e["name"]) for e in els}
+
+    def open_one(b, level):
+        if SEND_WORDS.search(b["name"]) or PANEL_SKIP.search(b["name"]):
+            ev.emit("skip", url=page.url, text=f"not opened: {b['name']} (starts, sends, adds or changes something)")
+            return
+        try:
+            page.get_by_role("button", name=b["name"], exact=True).first.click(timeout=2000)
+            page.wait_for_timeout(400)
+        except Exception as e:
+            ev.emit("note", url=page.url, text=f"could not open {b['name']}: {type(e).__name__} {str(e).splitlines()[0][:160]}")
+            return
+        new = []
+        for e in annotate(page.evaluate(EXTRACT)):
+            if e.get("name") and (e["role"], e["name"]) not in seen:
+                seen.add((e["role"], e["name"]))
+                e["under_button"] = b["name"]
+                new.append(e)
+        for e in new:  # a dropdown in a panel is read even when its locator is not unique: record_options falls back to its name
+            if e["role"] == "combobox":
+                e["options"] = record_options(page, e, ev)
+        els.extend(new)
+        if level < depth:
+            for nb in [e for e in new if e["role"] == "button" and e["stable"]]:
+                open_one(nb, level + 1)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(250)
+
+    for b in [e for e in els if e["role"] == "button" and e.get("name") and e.get("stable") and not e.get("under_tab")]:
+        page.keyboard.press("Escape")  # close whatever the last button left open
+        open_one(b, 1)
+
+
+def pick_sweep(els):
+    """The dropdown worth sweeping when none was asked for: the one with the most recorded options (two or more), or None."""
+    combos = [e for e in els if e["role"] == "combobox" and e.get("name") and len(e.get("options") or []) >= 2]
+    return max(combos, key=lambda e: len(e["options"]))["name"] if combos else None
+
+
+def mark_sweep(els, sweep, revealed):
+    """Keep on the page what its sweep shows: a field only some options add is listed with shown_when (those options),
+    and a field an option removes gets hidden_when (that option). The draft page filters on these, not on the sweep."""
+    for opt, res in sweep["options"].items():
+        for key in res.get("removes", []):
+            for e in els:
+                if f'{e["role"]}:{e["name"]}' == key:
+                    e.setdefault("hidden_when", []).append(opt)
+    have = {(e["role"], e["name"]) for e in els}
+    added = {}
+    for opt, elems in revealed.items():
+        for e in elems:
+            key = (e["role"], e["name"])
+            if key in have:
+                continue
+            if key not in added:
+                added[key] = {**e, "shown_when": []}
+                els.append(added[key])
+            added[key]["shown_when"].append(opt)
 
 
 def should_peek(el):
@@ -548,11 +631,12 @@ def crawl(a):
         def map_here(settled, after=None, writes=None, observed=None):
             """Every element on screen now -> a page entry of the app map (after: the case step that revealed it)."""
             els = annotate(page.evaluate(EXTRACT))
-            sweep = None
+            sweep, revealed = None, {}
             if a.safe_clicks:
                 # tabs (e.g. Adquiriente / Emisor) reveal their own dropdowns: select each one (a view switch, not a write),
                 # keep what appears under it, then select the tab that was selected at the start again
-                first = next((e for e in els if e["role"] == "tab" and e.get("selected") == "true"), None)
+                # the tab the page opens on: the one marked selected, else the first tab (apps that mark the active tab in CSS only)
+                first = next((e for e in els if e["role"] == "tab" and e.get("selected") == "true"), None) or next((e for e in els if e["role"] == "tab"), None)
                 seen_keys = {(e["role"], e["name"]) for e in els}
                 for tab in [e for e in els if e["role"] == "tab" and e["stable"] and e.get("selected") != "true"]:
                     try:
@@ -563,7 +647,14 @@ def crawl(a):
                         continue
                     under = annotate(page.evaluate(EXTRACT))
                     if sweep is None:  # the sweep runs while the tab that holds its dropdown is selected
-                        sweep = try_sweep(page, a.sweep, lambda: annotate(page.evaluate(EXTRACT)), ev)
+                        sweep = try_sweep(page, a.sweep, lambda: annotate(page.evaluate(EXTRACT)), ev, revealed)
+                    if sweep is None and a.safe_clicks and not a.no_auto_sweep and not a.sweep:
+                        for el in under:  # none asked for: this tab's busiest dropdown, while the tab is still selected
+                            if el["role"] == "combobox" and el.get("name"):
+                                el["options"] = record_options(page, el, ev)
+                        control = pick_sweep(under)
+                        if control:
+                            sweep = try_sweep(page, [f"{urlparse(page.url).path}={control}"], lambda: annotate(page.evaluate(EXTRACT)), ev, revealed)
                     for el in under:
                         if (el["role"], el["name"]) not in seen_keys:
                             seen_keys.add((el["role"], el["name"]))
@@ -574,11 +665,18 @@ def crawl(a):
                         page.get_by_role("tab", name=first["name"], exact=True).first.click(timeout=2000)
                     except Exception:
                         pass
+                open_panels(page, els, ev)
                 for el in els:
-                    if should_peek(el):
+                    if should_peek(el) and "options" not in el:
                         el["options"] = record_options(page, el, ev)
             if sweep is None:  # a dropdown that is on the first view (no tab to select)
-                sweep = try_sweep(page, a.sweep, lambda: annotate(page.evaluate(EXTRACT)), ev)
+                sweep = try_sweep(page, a.sweep, lambda: annotate(page.evaluate(EXTRACT)), ev, revealed)
+            if sweep is None and a.safe_clicks and not a.no_auto_sweep and not a.sweep:  # none asked for: the page's busiest dropdown
+                control = pick_sweep(els)
+                if control:
+                    sweep = try_sweep(page, [f"{urlparse(page.url).path}={control}"], lambda: annotate(page.evaluate(EXTRACT)), ev, revealed)
+            if sweep:
+                mark_sweep(els, sweep, revealed)
             sig = hashlib.sha1("|".join(sorted(f'{e["role"]}:{e["name"]}:{e["id"]}' for e in els)).encode()).hexdigest()[:10]
             shot = f"{len(pages):02d}.png"
             if a.slow:
@@ -668,6 +766,7 @@ if __name__ == "__main__":
     ap.add_argument("--max-pages", type=int, default=25)
     ap.add_argument("--safe-clicks", action="store_true")
     ap.add_argument("--sweep", action="append", default=[], help="PATH=Control: select each option of that dropdown and record what changes")
+    ap.add_argument("--no-auto-sweep", action="store_true", help="with --safe-clicks, do not sweep the busiest dropdown when no --sweep is given")
     ap.add_argument("--headed", action="store_true")
     ap.add_argument("--video", default="", metavar="DIR", help="record the crawl as a .webm video into DIR")
     ap.add_argument("--slow", type=int, default=0, metavar="MS", help="reveal elements one at a time, MS apart (for showing people)")

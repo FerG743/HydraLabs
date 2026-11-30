@@ -320,8 +320,47 @@ func main() {
 		save := fs.String("save", "", "write the drafts that passed in a saved run into cases/: its folder, or \"last\"")
 		plain := fs.Bool("plain", false, "comparison: draft with no drafting rules and no planning call (the checks still run)")
 		noStates := fs.Bool("no-states", false, "comparison: draft without the observed states from the exploration")
+		page := fs.String("page", "", "the page a spine is for, e.g. /cobro (with --describe or --answer)")
+		describe := fs.String("describe", "", "describe the page in any words (or @file): its items become the spine, checked against the crawl")
+		answer := fs.String("answer", "", "answer one question of the page's spine: ID=choice (e.g. S3=Liverpool)")
 		fs.Parse(os.Args[2:])
 		if err = cfg.requireHome(); err != nil {
+			break
+		}
+		if *describe != "" || *answer != "" {
+			if *page == "" {
+				err = fmt.Errorf("--describe and --answer need --page (e.g. --page /cobro)")
+				break
+			}
+			if *describe != "" {
+				text := *describe
+				if strings.HasPrefix(text, "@") {
+					b, e := os.ReadFile(expand(text[1:]))
+					if e != nil {
+						err = e
+						break
+					}
+					text = string(b)
+				}
+				s, e := cfg.BuildSpine(*page, strings.TrimSpace(text))
+				if e != nil {
+					err = e
+					break
+				}
+				cfg.printSpine(s)
+				break
+			}
+			id, val, ok := strings.Cut(*answer, "=")
+			if !ok {
+				err = fmt.Errorf("--answer takes ID=choice, e.g. --answer S3=Liverpool")
+				break
+			}
+			s, e := cfg.AnswerSpine(*page, strings.TrimSpace(id), val)
+			if e != nil {
+				err = e
+				break
+			}
+			cfg.printSpine(s)
 			break
 		}
 		cfg.PlainDrafts = *plain

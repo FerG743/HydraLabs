@@ -23,7 +23,7 @@ func TestAnswerMissingItsFinalBraceStillParses(t *testing.T) {
 func TestControlVisibleRendersAsATextCheck(t *testing.T) {
 	m := modelCase{Name: "a", Expected: []struct{ Kind, Target, Between string }{{Kind: "control_visible", Target: "Agregar"}}}
 	d := m.draft()
-	if len(d.Expected) != 1 || !strings.Contains(d.Expected[0], `appears in "Agregar".`) {
+	if len(d.Expected) != 1 || d.Expected[0] != `The page shows "Agregar".` {
 		t.Fatalf("got %q", d.Expected)
 	}
 }

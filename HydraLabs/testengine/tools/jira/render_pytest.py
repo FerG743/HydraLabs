@@ -54,6 +54,7 @@ EXPECTED = [
     (r'^Orders? .*\bappears?\b.*$', "numbers_visible"),
     (r'^No .*"(.+?)".* appears\.?$', "text_hidden"),
     (r'^The "(.+?)" .*disappears\.?$', "text_hidden"),
+    (r'^The page shows "(.+?)"\.?$', "text_visible"),
     (r'^.*\bappears in "(.+?)"\.?$', "text_visible"),
 ]
 ANCHORS = {"rejected_client": "upload_binary"}  # expected op -> the step op it is checked right after

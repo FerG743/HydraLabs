@@ -274,7 +274,7 @@ func (m modelCase) draft() Draft {
 		line := map[string]string{
 			"disabled_then_enabled":  `"` + t + `" is disabled before ` + strings.TrimSpace(e.Between) + ` and enabled after.`,
 			"appears_in":             `After processing, the order appears in "` + t + `".`,
-			"control_visible":        `The page shows "` + t + `": it appears in "` + t + `".`,
+			"control_visible":        `The page shows "` + t + `".`,
 			"empty_state_disappears": `The "` + t + `" empty state disappears.`,
 			"no_message":             `No "` + t + `" message appears.`,
 			"error_shown":            "An error toast or alert is shown to the user.",

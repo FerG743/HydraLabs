@@ -22,7 +22,8 @@ type SpineItem struct {
 	ID       string   `json:"id"`
 	Kind     string   `json:"kind"` // field | button | dropdown | option | result
 	Name     string   `json:"name"`
-	Of       string   `json:"of,omitempty"` // an option's dropdown
+	Said     string   `json:"said,omitempty"` // a phrase the description says that no item covers
+	Of       string   `json:"of,omitempty"`   // an option's dropdown
 	Status   string   `json:"status"`
 	Question string   `json:"question,omitempty"`
 	Options  []string `json:"options,omitempty"` // the choices a question offers
@@ -38,6 +39,7 @@ type Spine struct {
 const (
 	notOnPage = "not on this page" // the answer that drops the item
 	keepAsIs  = "keep as written"  // the answer that keeps the description's name though the crawl lacks it
+	notNeeded = "not needed"       // the answer that drops a phrase no item covers
 )
 
 var spineSlug = regexp.MustCompile(`[^a-z0-9]+`)
@@ -116,19 +118,41 @@ func (c Config) BuildSpine(page, description string) (Spine, error) {
 	if !found {
 		return s, fmt.Errorf("the crawl has no page %s", page)
 	}
-	listed, err := c.askSpine(page, description, pageVocab(els))
+	listed, err := c.askSpine(page, description)
 	if err != nil {
 		return s, err
 	}
 	prior, _ := c.loadSpine(page)
-	for i, l := range listed {
-		it := SpineItem{ID: fmt.Sprintf("S%d", i+1), Kind: l.Kind, Name: l.Name, Of: l.Of}
+	rename := map[string]string{} // a dropdown answered before keeps its answered name, so its options still find it
+	for _, l := range listed {
+		if l.Kind == "dropdown" {
+			if old, ok := sameItem(prior.Items, SpineItem{Kind: "dropdown", Name: l.Name}); ok && old.Answer != "" {
+				rename[plainKey(l.Name)] = old.Name
+			}
+		}
+	}
+	for i := range listed {
+		if n, ok := rename[plainKey(listed[i].Of)]; ok && listed[i].Kind == "option" {
+			listed[i].Of = n
+		}
+	}
+	for _, l := range listed {
+		it := SpineItem{Kind: l.Kind, Name: l.Name, Of: l.Of}
 		if old, ok := sameItem(prior.Items, it); ok && old.Answer != "" {
-			old.ID = it.ID
 			s.Items = append(s.Items, old)
 			continue
 		}
 		s.Items = append(s.Items, checkItem(it, els))
+	}
+	for _, phrase := range uncoveredPhrases(description, s.Items) {
+		if old, ok := samePhrase(prior.Items, phrase); ok && old.Answer != "" {
+			s.Items = append(s.Items, old)
+			continue
+		}
+		s.Items = append(s.Items, phraseQuestion(phrase))
+	}
+	for i := range s.Items {
+		s.Items[i].ID = fmt.Sprintf("S%d", i+1)
 	}
 	if err := os.MkdirAll(filepath.Dir(c.spinePath(page)), 0o755); err != nil {
 		return s, err
@@ -156,9 +180,18 @@ func (c Config) AnswerSpine(page, id, answer string) (Spine, error) {
 			return s, fmt.Errorf("give an answer for %s", id)
 		}
 		it.Answer = answer
+		if it.Said == "" {
+			it.Said = it.Name // the name the description gave, kept so a re-description still finds this answer
+		}
+		if it.Kind == "dropdown" && answer != notOnPage && answer != keepAsIs {
+			c.recheckOptions(&s, it.Name, answer)
+		}
 		switch answer {
-		case notOnPage:
+		case notOnPage, notNeeded:
 			it.Status = "dropped"
+		case "add as field", "add as button", "add as result":
+			it.Kind = strings.TrimPrefix(answer, "add as ")
+			*it = withAnswer(c.checkNow(*it, s.Page), answer)
 		case keepAsIs:
 			it.Status = "kept"
 		default:
@@ -233,7 +266,7 @@ func matchName(list []string, want string) string {
 
 func sameItem(items []SpineItem, it SpineItem) (SpineItem, bool) {
 	for _, o := range items {
-		if o.Kind == it.Kind && o.Of == it.Of && plainKey(o.Name) == plainKey(it.Name) {
+		if o.Kind == it.Kind && o.Of == it.Of && (plainKey(o.Name) == plainKey(it.Name) || o.Said != "" && plainKey(o.Said) == plainKey(it.Name)) {
 			return o, true
 		}
 	}
@@ -309,35 +342,21 @@ func comboNames(els []CrawlElement) []string {
 	return out
 }
 
-func pageVocab(els []CrawlElement) string {
-	var b strings.Builder
-	for _, e := range els {
-		if e.Name == "" || e.Role == "link" || e.Role == "menuitem" {
-			continue
-		}
-		fmt.Fprintf(&b, "  %s %q", e.Role, e.Name)
-		if len(e.Options) > 0 {
-			fmt.Fprintf(&b, " options: %s", strings.Join(e.Options, ", "))
-		}
-		b.WriteString("\n")
-	}
-	return b.String()
-}
-
 const spineRules = `You list what one page of a web app has, from a plain-language description a tester wrote.
 Answer ONLY a JSON object: {"items":[{"kind":"field|button|dropdown|option|result","name":"...","of":"..."}]}
 - field: a text box or input the page takes. button: a button the page offers. dropdown: a select the page has.
 - option: one choice of a dropdown; "of" is that dropdown's name. result: what the page shows at the end.
-Use the names the description gives, in its own words. List only what the description states. No prose.`
+Each name is a short phrase copied from the description, never a whole sentence. Each option of a dropdown is its own item, with "of" set to the dropdown. Do not correct or look up names. List only what the description says the page has. No prose.
+Example. Description: "This page takes a store, Suburbia or Liverpool, and an order number, with a Cobrar button, and shows the results." Answer: {"items":[{"kind":"dropdown","name":"store","of":""},{"kind":"option","name":"Suburbia","of":"store"},{"kind":"option","name":"Liverpool","of":"store"},{"kind":"field","name":"order number","of":""},{"kind":"button","name":"Cobrar","of":""},{"kind":"result","name":"results","of":""}]}`
 
 type spineListed struct{ Kind, Name, Of string }
 
 // askSpine: the model's one job here is listing what the description says; the crawl check is code.
-func (c Config) askSpine(page, description, vocab string) ([]spineListed, error) {
+func (c Config) askSpine(page, description string) ([]spineListed, error) {
 	body, _ := json.Marshal(map[string]any{"model": c.Model, "temperature": 0, "max_tokens": 2000, "reasoning_effort": "none",
 		"messages": []map[string]string{
 			{"role": "system", "content": spineRules},
-			{"role": "user", "content": fmt.Sprintf("Page: %s\n\nDescription:\n%s\n\nThe page's elements (from its crawl), for the names:\n%s\nAnswer ONLY with the JSON object.", page, description, vocab)}}})
+			{"role": "user", "content": fmt.Sprintf("Page: %s\n\nDescription:\n%s\n\nAnswer ONLY with the JSON object.", page, description)}}})
 	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Post(c.LMURL+"/chat/completions", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("the model is not reachable at %s: %w", c.LMURL, err)
@@ -369,7 +388,20 @@ func (c Config) askSpine(page, description, vocab string) ([]spineListed, error)
 			items = append(items, it)
 		}
 	}
-	return items, nil
+	// a name the description never mentions is not on the page as described: dropped; a dropdown an option names is kept
+	ofs, low := map[string]bool{}, plainKey(description)
+	for _, it := range items {
+		if it.Kind == "option" {
+			ofs[plainKey(it.Of)] = true
+		}
+	}
+	var grounded []spineListed
+	for _, it := range items {
+		if strings.Contains(low, plainKey(it.Name)) || ofs[plainKey(it.Name)] {
+			grounded = append(grounded, it)
+		}
+	}
+	return grounded, nil
 }
 
 func (c Config) printSpine(s Spine) {
@@ -383,4 +415,99 @@ func (c Config) printSpine(s Spine) {
 	if open := openQuestions(s); len(open) > 0 {
 		fmt.Printf("cases for %s are held until these are answered: hydra design --project %s --page %s --answer %s=<choice>\n", s.Page, c.Project, s.Page, open[0].ID)
 	}
+}
+
+// recheckOptions: an option waiting on a dropdown that was just named gets checked against that dropdown's options.
+func (c Config) recheckOptions(s *Spine, oldName, newName string) {
+	cr, err := c.loadCrawl()
+	if err != nil || cr == nil {
+		return
+	}
+	els, found := pageElements(cr, s.Page)
+	if !found {
+		return
+	}
+	for i := range s.Items {
+		it := &s.Items[i]
+		if it.Kind != "option" || it.Status != "question" || !sameName(it.Of, oldName) {
+			continue
+		}
+		it.Of = newName
+		checked := checkItem(SpineItem{ID: it.ID, Kind: it.Kind, Name: it.Name, Of: it.Of}, els)
+		it.Status, it.Name, it.Question, it.Options = checked.Status, checked.Name, checked.Question, checked.Options
+	}
+}
+
+// phraseSplit cuts a description into the pieces a person would name one thing per: punctuation and connecting words.
+var phraseSplit = regexp.MustCompile(`(?i)[,;.:\n]|\s(?:y|o|en|con|and|or|with)\s`)
+
+var contentStop = map[string]bool{"esta": true, "este": true, "pagina": true, "page": true, "this": true, "that": true, "shows": true, "muestra": true, "takes": true, "para": true, "with": true, "final": true, "entre": true, "tambien": true, "también": true}
+
+// contentWords: the words of a phrase that say something (the stop words and short words do not count).
+func contentWords(s string) []string {
+	var out []string
+	for _, w := range strings.FieldsFunc(plainKey(s), func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r > 127) }) {
+		if len(w) >= 4 && !contentStop[w] || strings.ContainsAny(w, "0123456789") {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// uncoveredPhrases: the pieces of the description that say something no item covers.
+func uncoveredPhrases(description string, items []SpineItem) []string {
+	var out []string
+	for _, chunk := range phraseSplit.Split(description, -1) {
+		chunk = strings.TrimSpace(chunk)
+		if chunk == "" || len(contentWords(chunk)) == 0 {
+			continue
+		}
+		covered := false
+		for _, it := range items {
+			for _, w := range contentWords(it.Name) {
+				if strings.Contains(plainKey(chunk), w) {
+					covered = true
+				}
+			}
+		}
+		if !covered {
+			out = append(out, chunk)
+		}
+	}
+	return out
+}
+
+func phraseQuestion(phrase string) SpineItem {
+	return SpineItem{Kind: "phrase", Name: phrase, Said: phrase, Status: "question",
+		Question: fmt.Sprintf("the description says %q, and no item of the page covers it. Which is it?", phrase),
+		Options:  []string{"add as field", "add as button", "add as result", notNeeded}}
+}
+
+func samePhrase(items []SpineItem, phrase string) (SpineItem, bool) {
+	for _, o := range items {
+		if o.Said != "" && o.Said == phrase {
+			return o, true
+		}
+	}
+	return SpineItem{}, false
+}
+
+// checkNow: the item checked against the page's crawl now (a person's "add as" answer).
+func (c Config) checkNow(it SpineItem, page string) SpineItem {
+	cr, err := c.loadCrawl()
+	if err != nil || cr == nil {
+		it.Status = "unchecked"
+		return it
+	}
+	els, found := pageElements(cr, page)
+	if !found {
+		it.Status = "unchecked"
+		return it
+	}
+	return checkItem(it, els)
+}
+
+func withAnswer(it SpineItem, answer string) SpineItem {
+	it.Answer = answer
+	return it
 }

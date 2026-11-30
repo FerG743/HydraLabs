@@ -140,3 +140,26 @@ func TestIncompleteInputsAreFlagged(t *testing.T) {
 		t.Fatal("a complete input is flagged")
 	}
 }
+
+// A field the crawl found under a dropdown's option carries that option, so the draft shows it only for that message.
+func TestInputsCarryWhichMessagesShowThem(t *testing.T) {
+	cr := &Crawl{Pages: []struct {
+		URL      string
+		Elements []CrawlElement
+	}{{URL: "http://x/SPDH", Elements: []CrawlElement{
+		{Role: "textbox", Name: "Saludo (ASCII, 30 hex)", ShownWhen: []string{"Greet"}},
+		{Role: "textbox", Name: "Monto (BCD, 8 hex)", HiddenWhen: []string{"Greet"}},
+	}}}}
+	got := inputsOf(cr, map[string]bool{})
+	for _, in := range got {
+		if in.Name == "Saludo (ASCII, 30 hex)" && (len(in.ShownWhen) != 1 || in.ShownWhen[0] != "Greet") {
+			t.Fatalf("shown: %+v", in)
+		}
+		if in.Name == "Monto (BCD, 8 hex)" && (len(in.HiddenWhen) != 1 || in.HiddenWhen[0] != "Greet") {
+			t.Fatalf("hidden: %+v", in)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("inputs: %+v", got)
+	}
+}

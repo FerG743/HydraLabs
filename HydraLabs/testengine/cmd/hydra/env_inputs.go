@@ -23,6 +23,8 @@ type Input struct {
 	InEnv       bool     `json:"inEnv"`
 	HandEntered bool     `json:"handEntered,omitempty"` // the options were typed in by a person, not crawled
 	Incomplete  string   `json:"incomplete,omitempty"`  // why a person needs to look at this input; "" when complete
+	ShownWhen   []string `json:"shownWhen,omitempty"`   // picked messages that show it; "" list means always
+	HiddenWhen  []string `json:"hiddenWhen,omitempty"`  // picked messages that hide it
 }
 
 // incompleteReason: a dropdown with no options, or a text box the crawl took its value for as its name.
@@ -55,12 +57,16 @@ func inputsOfHand(cr *Crawl, have map[string]bool, hand map[string][]string) []I
 	for _, p := range cr.Pages {
 		page := pagePath(p.URL)
 		for _, e := range p.Elements {
-			key := page + "|" + e.Under + "|" + e.Name
+			group := e.Under
+			if group == "" {
+				group = e.UnderButton
+			}
+			key := page + "|" + group + "|" + e.Name
 			if e.Name == "" || (e.Role != "textbox" && e.Role != "combobox") || seen[key] {
 				continue
 			}
 			seen[key] = true
-			in := Input{Name: e.Name, Field: e.Role, EnvName: envName(e.Name), Options: e.Options, Page: page, Group: e.Under, Labelled: labelLike(e.Name)}
+			in := Input{Name: e.Name, Field: e.Role, EnvName: envName(e.Name), Options: e.Options, Page: page, Group: group, Labelled: labelLike(e.Name), ShownWhen: e.ShownWhen, HiddenWhen: e.HiddenWhen}
 			if e.Role == "combobox" && len(in.Options) == 0 && len(hand[e.Name]) > 0 {
 				in.Options, in.HandEntered = hand[e.Name], true
 			}

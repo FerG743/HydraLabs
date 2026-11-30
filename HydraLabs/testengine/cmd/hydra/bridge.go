@@ -31,7 +31,10 @@ type CrawlElement struct {
 	Placeholder                            string
 	Stable                                 bool
 	Options                                []string
-	Under                                  string `json:"under_tab,omitempty"` // the tab that revealed it (e.g. Adquirente)
+	Under                                  string   `json:"under_tab,omitempty"`    // the tab that revealed it (e.g. Adquirente)
+	UnderButton                            string   `json:"under_button,omitempty"` // the button whose panel showed it (e.g. Configurar servidor)
+	ShownWhen                              []string `json:"shown_when,omitempty"`   // the dropdown options that show it (it is not on the page otherwise)
+	HiddenWhen                             []string `json:"hidden_when,omitempty"`  // the dropdown options that hide it
 }
 type Crawl struct {
 	Pages []struct {

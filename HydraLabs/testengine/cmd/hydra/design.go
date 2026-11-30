@@ -332,6 +332,12 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 	envKeys := readEnvKeys(filepath.Join(c.Home, ".env"))
 	names, roles := elementNames(cr), elementRoles(cr)
 	start := pageNamed(requirement, known)
+	spine, spineErr := c.loadSpine(start) // the page's described items; its open questions hold the cases
+	if start != "" && spineErr == nil {
+		if open := openQuestions(spine); len(open) > 0 {
+			return d, fmt.Errorf("held: %d question(s) on %s are not answered yet (%s): answer them on the draft page, or hydra design --project %s --page %s --answer %s=<choice>", len(open), start, open[0].Question, c.Project, start, open[0].ID)
+		}
+	}
 	existing := ""
 	if ix, err := c.BuildIndex(); err == nil { // cases already written for this page or these names: do not repeat them
 		if rel := ix.Related(requirement, 5); len(rel) > 0 {
@@ -349,6 +355,9 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 		observed = nil
 	}
 	existing += observed.prompt()
+	if start != "" && spineErr == nil {
+		existing += spinePrompt(spine)
+	}
 	plan, ptokens := "", 0
 	if !c.PlainDrafts {
 		if plan, ptokens, err = c.askPlan(requirement, c.accessNote(), vocab, existing, max); err != nil {

@@ -87,7 +87,7 @@ func (c Config) designView() http.Handler {
 			json.NewEncoder(w).Encode(map[string]string{"error": "no crawl yet: run hydra crawl first"})
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"pages": crawlPaths(cr), "inputs": inputsOfHand(cr, readEnvKeys(filepath.Join(c.Home, ".env")), loadHandOptions(c.handOptionsPath())), "sweeps": sweepsFromFile(c.crawlPath()), "locators": pageLocators(cr)})
+		json.NewEncoder(w).Encode(map[string]any{"pages": crawlPaths(cr), "inputs": inputsOfHand(cr, readEnvKeys(filepath.Join(c.Home, ".env")), loadHandOptions(c.handOptionsPath())), "sweeps": sweepsFromFile(c.crawlPath()), "locators": pageLocators(cr), "spines": c.loadSpines()})
 	})
 	mux.HandleFunc("/api/options", func(w http.ResponseWriter, r *http.Request) { // a person's options for a dropdown the crawl could not open
 		w.Header().Set("Content-Type", "application/json")
@@ -128,6 +128,48 @@ func (c Config) designView() http.Handler {
 		}
 		reply(200, map[string]string{"saved": in.Name})
 	})
+	mux.HandleFunc("/api/describe", func(w http.ResponseWriter, r *http.Request) { // the page's description becomes its spine
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(code int, v any) { w.WriteHeader(code); json.NewEncoder(w).Encode(v) }
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			reply(405, map[string]string{"error": "POST JSON only"})
+			return
+		}
+		var in struct{ Page, Description string }
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(in.Description) == "" {
+			reply(400, map[string]string{"error": "write the description first"})
+			return
+		}
+		s, err := c.BuildSpine(in.Page, strings.TrimSpace(in.Description))
+		if err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		reply(200, s)
+	})
+	mux.HandleFunc("/api/answer", func(w http.ResponseWriter, r *http.Request) { // one answer to a spine question
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(code int, v any) { w.WriteHeader(code); json.NewEncoder(w).Encode(v) }
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			reply(405, map[string]string{"error": "POST JSON only"})
+			return
+		}
+		var in struct{ Page, ID, Answer string }
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		s, err := c.AnswerSpine(in.Page, in.ID, in.Answer)
+		if err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		reply(200, s)
+	})
 	return mux
 }
 
@@ -150,16 +192,17 @@ small{color:#666}ol,ul{margin:4px 0 4px 20px;padding:0}
 <div style="position:relative"><textarea id=req placeholder="Page: /Tarjetas&#10;The Tarjetas page shows the buttons &quot;Agregar&quot; and &quot;Procesar&quot;."></textarea><div id=slash></div></div>
 <p><button class=go id=draft onclick=draft()>Draft cases</button> <button id=save onclick=save() disabled>Save passing drafts to cases/</button></p>
 <div class=card><b>Page</b> <small>the pages the crawl knows: picking one sets the requirement's Page line. In the requirement, type / to insert a name this page shows</small><div><select id=pageSel onchange=pickPage()></select></div></div>
+<div class=card><b>Describe this page</b> <small>what the page does, in any words. The fields, buttons and dropdown options it names are checked against the crawl; what the crawl does not have becomes a question beside its input</small><textarea id=desc placeholder="e.g. This page charges big-ticket orders: a 10-digit order number, a store dropdown with Suburbia or Liverpool, and it shows the results at the end"></textarea><div><button onclick=describe()>Save description</button></div></div>
 <div class=card><div id=msgBox></div><b>Inputs</b> <small>what the app shows: pick a value, or type one, then save it to .env (a name already in .env is never overwritten)</small><div id=inputsBody></div></div>
 <div id=msg></div><div id=out></div>
 <script>
 const $=id=>document.getElementById(id);
-let allInputs=[], allSweeps=[], allLocators={}, slashAt=-1, slashItems=[];
+let allInputs=[], allSweeps=[], allLocators={}, allSpines=[], qsNow=[], slashAt=-1, slashItems=[];
 async function loadInputs(){
   try{
     const r=await fetch('api/inputs'); const j=await r.json();
     if(!r.ok){$('msg').textContent=j.error;return}
-    allInputs=j.inputs; allSweeps=j.sweeps||[]; allLocators=j.locators||{};
+    allInputs=j.inputs; allSweeps=j.sweeps||[]; allLocators=j.locators||{}; allSpines=j.spines||[];
     const keep=$('pageSel').value; // a refresh after a save keeps the page that was picked
     $('pageSel').innerHTML='<option value="">(choose a page)</option>'+j.pages.map(p=>'<option>'+esc(p)+'</option>').join('');
     $('pageSel').value=keep;
@@ -171,6 +214,7 @@ function renderInputs(){
   const page=$('pageSel').value;
   if(!page){$('inputsBody').innerHTML='<p><small>Choose a page above to see its inputs.</small></p>';$('msgBox').innerHTML='';return}
   let mine=allInputs.filter(i=>i.page===page);
+  qsNow=openQs(page);
   const sw=allSweeps.find(v=>v.page===page);
   const prevMsg=$('msgSel')?$('msgSel').value:'';
   $('msgBox').innerHTML=sw?'<b>'+esc(sw.control)+'</b> <small>pick a message to see only the fields it shows</small><div><select id=msgSel onchange=renderInputs()><option value="">(all fields)</option>'+sw.messages.map(m=>'<option value="'+esc(m.name)+'">'+esc(m.name)+'</option>').join('')+'</select></div>':'';
@@ -196,7 +240,9 @@ function renderInputs(){
     html+='</details>';
   }
   const nIncomplete=mine.filter(i=>i.incomplete).length;
-  $('inputsBody').innerHTML=(nIncomplete?'<p class=bad>'+nIncomplete+' input'+(nIncomplete>1?'s':'')+' on this page need a look (marked ⚠)</p>':'<p><small>every input here has what it needs</small></p>')+html;
+  const loose=qsNow.filter(q=>!mine.some(i=>sameName(i.name,q.name)));
+  const top=loose.length?'<div class=card><b>Questions for this page</b> <small>the description names these; the crawl does not have them</small>'+loose.map(q=>'<div><small>'+esc(q.kind)+'</small> <div class=bad>? '+esc(q.question)+'</div>'+questionChoice(q)+'</div>').join('')+'</div>':'';
+  $('inputsBody').innerHTML=(nIncomplete?'<p class=bad>'+nIncomplete+' input'+(nIncomplete>1?'s':'')+' on this page need a look (marked ⚠)</p>':'<p><small>every input here has what it needs</small></p>')+top+html;
 }
 function optionsEditor(i,k){
   if(i.field!=='combobox')return '';
@@ -213,14 +259,37 @@ async function saveOptions(k,name){
     loadInputs();
   }catch(e){$('msg').textContent=e.message}
 }
+const norm=s=>String(s).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
+function sameName(a,b){a=norm(a);b=norm(b);return a===b||(a.length>=4&&b.length>=4&&(a.includes(b)||b.includes(a)))}
+function openQs(page){const s=allSpines.find(x=>x.page===page);return s?(s.items||[]).filter(i=>i.status==='question'):[]}
+function questionChoice(q){return '<div><select id="a'+esc(q.id)+'">'+(q.options||[]).map(o=>'<option>'+esc(o)+'</option>').join('')+'</select> <button onclick="answerQ(\''+esc(q.id)+'\')">Answer</button></div>'}
+async function answerQ(id){
+  try{
+    await post('api/answer',{page:$('pageSel').value,id:id,answer:$('a'+id).value});
+    $('msg').textContent='answered '+id; loadInputs();
+  }catch(e){$('msg').textContent=e.message}
+}
+async function describe(){
+  const page=$('pageSel').value; const text=$('desc').value.trim();
+  if(!page){$('msg').textContent='Choose a page first.';return}
+  if(!text){$('msg').textContent='Write the description first.';return}
+  try{
+    const s=await post('api/describe',{page:page,description:text});
+    const n=(s.items||[]).filter(i=>i.status==='question').length;
+    $('msg').textContent='Saved the description: '+(s.items||[]).length+' item(s), '+n+' question(s) to answer.';
+    loadInputs();
+  }catch(e){$('msg').textContent=e.message}
+}
 function inputRow(i,k){
   const opts=(i.options&&i.options.length)?i.options:(i.suggestion?[i.suggestion]:[]);
   const flag=i.incomplete?'<div class=bad>⚠ incomplete: '+esc(i.incomplete)+'</div>':'';
+  const q=qsNow.find(x=>sameName(x.name,i.name));
+  const ask=q?'<div class=bad>? '+esc(q.question)+'</div>'+questionChoice(q):'';
   return '<div class=card>'+flag+'<b>'+esc(i.name)+'</b> <small>'+esc(i.field)+'</small>'+(i.inEnv?' <small>· already in .env</small>':'')+'<div>'
     +'name in .env: <input id="n'+k+'" value="'+esc(i.envName)+'"'+(i.inEnv?' disabled':'')+'> '
     +'<select id="v'+k+'"><option value="">(choose)</option>'+opts.map(o=>'<option>'+esc(o)+'</option>').join('')+'</select> '
     +'<input id="t'+k+'" placeholder="or type a value"> '
-    +'<button onclick="saveVal('+k+')"'+(i.inEnv?' disabled':'')+'>Save to .env</button></div>'+optionsEditor(i,k)+'</div>';
+    +'<button onclick="saveVal('+k+')"'+(i.inEnv?' disabled':'')+'>Save to .env</button></div>'+ask+optionsEditor(i,k)+'</div>';
 }
 async function saveVal(k){
   const name=$('n'+k).value.trim();

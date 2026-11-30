@@ -47,3 +47,54 @@ def test_a_send_like_option_is_never_selected():
     import crawl
     assert crawl.SEND_WORDS.search("Enviar mensaje")
     assert not crawl.SEND_WORDS.search("Solicitud de Plan 08 (Compra Normal)")
+
+
+def test_the_busiest_dropdown_is_picked_for_a_sweep_when_none_is_asked():
+    import crawl
+    els = [{"role": "combobox", "name": "Destino", "options": ["sim", "qa"]},
+           {"role": "combobox", "name": "Mensaje", "options": ["Greet", "Plan 08", "Plan 11"]},
+           {"role": "combobox", "name": "Solo", "options": ["uno"]},
+           {"role": "textbox", "name": "Monto", "options": []}]
+    assert crawl.pick_sweep(els) == "Mensaje"
+
+
+def test_no_sweep_is_picked_when_no_dropdown_has_two_options():
+    import crawl
+    assert crawl.pick_sweep([{"role": "combobox", "name": "Solo", "options": ["uno"]}]) is None
+    assert crawl.pick_sweep([{"role": "textbox", "name": "Monto"}]) is None
+
+
+def test_a_message_only_field_is_kept_on_the_page_with_the_options_that_show_it():
+    import crawl
+    els = [{"role": "combobox", "name": "Mensaje"}, {"role": "textbox", "name": "Monto (BCD, 8 hex)"}]
+    saludo = {"role": "textbox", "name": "Saludo (ASCII, 30 hex)", "locator": "x"}
+    sweep = {"options": {
+        "Greet": {"adds": ["textbox:Saludo (ASCII, 30 hex)"], "removes": ["textbox:Monto (BCD, 8 hex)"]},
+        "Plan 08": {"adds": ["textbox:Saludo (ASCII, 30 hex)"], "removes": []},
+    }}
+    crawl.mark_sweep(els, sweep, {"Greet": [saludo], "Plan 08": [dict(saludo)]})
+    added = [e for e in els if e["name"].startswith("Saludo")]
+    assert len(added) == 1 and added[0]["shown_when"] == ["Greet", "Plan 08"]
+    monto = next(e for e in els if e["name"].startswith("Monto"))
+    assert monto["hidden_when"] == ["Greet"] and "shown_when" not in monto
+    assert "hidden_when" not in next(e for e in els if e["name"] == "Mensaje")
+
+
+def test_a_field_already_on_the_page_is_not_duplicated():
+    import crawl
+    els = [{"role": "textbox", "name": "Monto (BCD, 8 hex)"}]
+    crawl.mark_sweep(els, {"options": {"Greet": {"adds": ["textbox:Monto (BCD, 8 hex)"]}}},
+                     {"Greet": [{"role": "textbox", "name": "Monto (BCD, 8 hex)"}]})
+    assert len(els) == 1 and "shown_when" not in els[0]
+
+
+def test_a_button_that_starts_sends_adds_or_changes_the_theme_is_never_opened():
+    import crawl
+    for name in ("Iniciar stub (ser el issuer)", "Agregar", "Enviar", "Procesar", "Descargar CSV", "Cambiar a modo oscuro", "Cerrar sesión"):
+        assert crawl.SEND_WORDS.search(name) or crawl.PANEL_SKIP.search(name), name
+
+
+def test_the_panel_buttons_are_still_opened():
+    import crawl
+    for name in ("Configurar servidor", "Diccionario", "Config", "Aprobada", "Aplicar a todos"):
+        assert not (crawl.SEND_WORDS.search(name) or crawl.PANEL_SKIP.search(name)), name

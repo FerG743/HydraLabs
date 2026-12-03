@@ -262,17 +262,34 @@ def record_options(page, el, ev):
     return []
 
 
-def annotate(els):
-    """Locator, stability and uniqueness for each element of a scan (a locator that matches several is not stable)."""
+def annotate(els, page=None):
+    """Locator, stability and uniqueness for each element of a scan (a locator that matches several is not stable).
+    A repeated control (ten "Ver" buttons, seven carousel dots) gets its position among the visible ones: unique, but
+    still weak, since rows have no identity of their own. With the page, the position is checked against what Playwright
+    counts; a count that differs (hidden copies, a looser name match) leaves the control not unique rather than wrong."""
     for el in els:
         el["locator"], el["strategy"], el["stable"] = best_locator(el)
     count = {}
     for el in els:
         count[el["locator"]] = count.get(el["locator"], 0) + 1
-    for el in els:  # a locator that matches several elements is not a locator (7 carousel dots share one testid)
-        el["unique"] = count[el["locator"]] == 1
+    seen = {}
+    for el in els:
+        loc, n = el["locator"], count[el["locator"]]
+        el["unique"] = n == 1
         el["stable"] = el["stable"] and el["unique"]
+        if n == 1:
+            continue
+        i = seen[loc] = seen.get(loc, -1) + 1
+        if page is not None and positional_count(page, loc) == n:
+            el["locator"], el["strategy"], el["unique"], el["repeat"] = f"{loc} >> visible=true >> nth={i}", "nth", True, [i, n]
     return els
+
+
+def positional_count(page, loc):
+    try:
+        return page.locator(f"{loc} >> visible=true").count()
+    except Exception:  # a selector Playwright cannot parse: no position is given
+        return -1
 
 
 def state_of(els):
@@ -381,7 +398,7 @@ def open_panels(page, els, ev, depth=2):
             ev.emit("note", url=page.url, text=f"could not open {b['name']}: {type(e).__name__} {str(e).splitlines()[0][:160]}")
             return
         new = []
-        for e in annotate(page.evaluate(EXTRACT)):
+        for e in annotate(page.evaluate(EXTRACT), page):
             if e.get("name") and (e["role"], e["name"]) not in seen:
                 seen.add((e["role"], e["name"]))
                 e["under_button"] = b["name"]
@@ -630,7 +647,7 @@ def crawl(a):
             settle()
         def map_here(settled, after=None, writes=None, observed=None):
             """Every element on screen now -> a page entry of the app map (after: the case step that revealed it)."""
-            els = annotate(page.evaluate(EXTRACT))
+            els = annotate(page.evaluate(EXTRACT), page)
             sweep, revealed = None, {}
             if a.safe_clicks:
                 # tabs (e.g. Adquiriente / Emisor) reveal their own dropdowns: select each one (a view switch, not a write),
@@ -645,16 +662,16 @@ def crawl(a):
                     except Exception as e:
                         ev.emit("note", url=page.url, text=f"could not select tab {tab['name']}: {type(e).__name__}")
                         continue
-                    under = annotate(page.evaluate(EXTRACT))
+                    under = annotate(page.evaluate(EXTRACT), page)
                     if sweep is None:  # the sweep runs while the tab that holds its dropdown is selected
-                        sweep = try_sweep(page, a.sweep, lambda: annotate(page.evaluate(EXTRACT)), ev, revealed)
+                        sweep = try_sweep(page, a.sweep, lambda: annotate(page.evaluate(EXTRACT), page), ev, revealed)
                     if sweep is None and a.safe_clicks and not a.no_auto_sweep and not a.sweep:
                         for el in under:  # none asked for: this tab's busiest dropdown, while the tab is still selected
                             if el["role"] == "combobox" and el.get("name"):
                                 el["options"] = record_options(page, el, ev)
                         control = pick_sweep(under)
                         if control:
-                            sweep = try_sweep(page, [f"{urlparse(page.url).path}={control}"], lambda: annotate(page.evaluate(EXTRACT)), ev, revealed)
+                            sweep = try_sweep(page, [f"{urlparse(page.url).path}={control}"], lambda: annotate(page.evaluate(EXTRACT), page), ev, revealed)
                     for el in under:
                         if (el["role"], el["name"]) not in seen_keys:
                             seen_keys.add((el["role"], el["name"]))
@@ -670,11 +687,11 @@ def crawl(a):
                     if should_peek(el) and "options" not in el:
                         el["options"] = record_options(page, el, ev)
             if sweep is None:  # a dropdown that is on the first view (no tab to select)
-                sweep = try_sweep(page, a.sweep, lambda: annotate(page.evaluate(EXTRACT)), ev, revealed)
+                sweep = try_sweep(page, a.sweep, lambda: annotate(page.evaluate(EXTRACT), page), ev, revealed)
             if sweep is None and a.safe_clicks and not a.no_auto_sweep and not a.sweep:  # none asked for: the page's busiest dropdown
                 control = pick_sweep(els)
                 if control:
-                    sweep = try_sweep(page, [f"{urlparse(page.url).path}={control}"], lambda: annotate(page.evaluate(EXTRACT)), ev, revealed)
+                    sweep = try_sweep(page, [f"{urlparse(page.url).path}={control}"], lambda: annotate(page.evaluate(EXTRACT), page), ev, revealed)
             if sweep:
                 mark_sweep(els, sweep, revealed)
             sig = hashlib.sha1("|".join(sorted(f'{e["role"]}:{e["name"]}:{e["id"]}' for e in els)).encode()).hexdigest()[:10]
@@ -753,7 +770,8 @@ def crawl(a):
     json.dump(out, open(a.out, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
     total = sum(len(pg["elements"]) for pg in pages)
     weak = sum(1 for pg in pages for e in pg["elements"] if not e["stable"])
-    ev.emit("done", pages=len(pages), elements=total, weak=weak, out=a.out)
+    shared = sum(1 for pg in pages for e in pg["elements"] if not e.get("unique", True))  # repeats Playwright counted differently
+    ev.emit("done", pages=len(pages), elements=total, weak=weak, shared=shared, out=a.out)
     return out
 
 

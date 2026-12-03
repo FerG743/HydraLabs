@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -204,31 +205,13 @@ func (c Config) askDrafts(requirement, access, vocab, existing, plan string, max
 	if c.PlainDrafts {
 		rules = plainRules
 	}
-	body, _ := json.Marshal(map[string]any{"model": c.Model, "temperature": 0, "max_tokens": 3000, "reasoning_effort": "none",
-		"messages": []map[string]string{
-			{"role": "system", "content": rules},
-			{"role": "user", "content": fmt.Sprintf("Requirement:\n%s\n\nThe app's access: %s\n\nThe app (from its crawl):\n%s\n%s\n%sWrite up to %d cases. Answer ONLY with a JSON object shaped like this example, no prose: %s", requirement, access, vocab, existing, planText(plan), max, designExample)}}})
-	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Post(c.LMURL+"/chat/completions", "application/json", bytes.NewReader(body))
-	if err != nil {
-		return nil, 0, fmt.Errorf("the model is not reachable at %s: %w", c.LMURL, err)
-	}
-	defer resp.Body.Close()
-	var r struct {
-		Choices []struct{ Message struct{ Content string } }
-		Usage   struct {
-			Total int `json:"total_tokens"`
-		}
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil || len(r.Choices) == 0 {
-		return nil, 0, fmt.Errorf("the model gave no answer (status %d)", resp.StatusCode)
-	}
 	var out struct{ Cases []modelCase }
-	content := closeJSON(r.Choices[0].Message.Content)
-	if err := json.Unmarshal([]byte(content), &out); err != nil {
-		return nil, r.Usage.Total, fmt.Errorf("the model's answer is not the agreed JSON (%v); its answer: %s", err, r.Choices[0].Message.Content)
+	total, content, err := c.askJSON(rules, fmt.Sprintf("Requirement:\n%s\n\nThe app's access: %s\n\nThe app (from its crawl):\n%s\n%s\n%sWrite up to %d cases. Answer ONLY with a JSON object shaped like this example, no prose: %s", requirement, access, vocab, existing, planText(plan), max, designExample), 3000, &out)
+	if err != nil {
+		return nil, total, err
 	}
 	if len(out.Cases) == 0 { // say what the model said, so an empty answer is not silent
-		return nil, r.Usage.Total, fmt.Errorf("the model returned no cases; its answer: %.300s", r.Choices[0].Message.Content)
+		return nil, total, fmt.Errorf("the model returned no cases; its answer: %.300s", content)
 	}
 	if len(out.Cases) > max {
 		out.Cases = out.Cases[:max]
@@ -237,7 +220,43 @@ func (c Config) askDrafts(requirement, access, vocab, existing, plan string, max
 	for _, mc := range out.Cases {
 		drafts = append(drafts, mc.draft())
 	}
-	return drafts, r.Usage.Total, nil
+	return drafts, total, nil
+}
+
+// askJSON: one chat call whose answer must parse into out. Malformed JSON is sent back once with the parse error, since
+// the same prompt at temperature 0 would give the same broken answer.
+func (c Config) askJSON(system, user string, maxTokens int, out any) (int, string, error) {
+	msgs := []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}}
+	total := 0
+	for attempt := 0; ; attempt++ {
+		body, _ := json.Marshal(map[string]any{"model": c.Model, "temperature": 0, "max_tokens": maxTokens, "reasoning_effort": "none", "messages": msgs})
+		resp, err := (&http.Client{Timeout: 5 * time.Minute}).Post(c.LMURL+"/chat/completions", "application/json", bytes.NewReader(body))
+		if err != nil {
+			return total, "", fmt.Errorf("the model is not reachable at %s: %w", c.LMURL, err)
+		}
+		var r struct {
+			Choices []struct{ Message struct{ Content string } }
+			Usage   struct {
+				Total int `json:"total_tokens"`
+			}
+		}
+		derr := json.NewDecoder(resp.Body).Decode(&r)
+		resp.Body.Close()
+		if derr != nil || len(r.Choices) == 0 {
+			return total, "", fmt.Errorf("the model gave no answer (status %d)", resp.StatusCode)
+		}
+		total += r.Usage.Total
+		content := r.Choices[0].Message.Content
+		err = json.Unmarshal([]byte(closeJSON(content)), out)
+		if err == nil {
+			return total, content, nil
+		}
+		if attempt == 1 {
+			return total, content, fmt.Errorf("the model's answer is not the agreed JSON, even after one retry (%v); its answer: %.500s", err, content)
+		}
+		msgs = append(msgs, map[string]string{"role": "assistant", "content": content},
+			map[string]string{"role": "user", "content": fmt.Sprintf("That answer is not valid JSON (%v). Answer again with ONLY the JSON object.", err)})
+	}
 }
 
 // modelCase is what the model answers: closed choices. Code turns it into the sentences the renderer maps, so the
@@ -320,13 +339,12 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 	if c.Model == "" || c.LMURL == "" {
 		return d, fmt.Errorf("design needs a model: set model in the profile or pass --model (e.g. prism-ml/bonsai-27b)")
 	}
-	raw, err := os.ReadFile(c.crawlPath())
+	cr, err := c.crawlForSpine() // with the dropdown options a person typed in where the crawl had none
 	if err != nil {
-		return d, fmt.Errorf("no crawl of %s yet: run hydra crawl --project %s first (the model may only use real elements)", c.App, c.Project)
+		return d, err
 	}
-	cr := &Crawl{}
-	if err := json.Unmarshal(raw, cr); err != nil {
-		return d, fmt.Errorf("%s: %w", c.crawlPath(), err)
+	if cr == nil {
+		return d, fmt.Errorf("no crawl of %s yet: run hydra crawl --project %s first (the model may only use real elements)", c.App, c.Project)
 	}
 	vocab, known := vocabulary(cr)
 	envKeys := readEnvKeys(filepath.Join(c.Home, ".env"))
@@ -358,6 +376,11 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 	if start != "" && spineErr == nil {
 		existing += spinePrompt(spine)
 	}
+	existing += envPrompt(envKeys)
+	if start == "" || spineErr != nil {
+		spine = Spine{} // no page, or no spine for it: nothing to hold the drafts to
+	}
+	pageEls, _ := pageElements(cr, start)
 	plan, ptokens := "", 0
 	if !c.PlainDrafts {
 		if plan, ptokens, err = c.askPlan(requirement, c.accessNote(), vocab, existing, max); err != nil {
@@ -424,8 +447,10 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 			res.Problems = append(res.Problems, unmatched(st, names)...)
 			res.Problems = append(res.Problems, fieldClicks(st, roles)...)
 		}
+		res.Problems = append(res.Problems, offSpine(dr, spine, pageEls)...)
 		for _, ex := range dr.Expected {
 			res.Problems = append(res.Problems, unrequested(ex, low)...)
+			res.Problems = append(res.Problems, pressedOnly(ex, dr.Steps, low+" "+spineResults(spine))...)
 			res.Problems = append(res.Problems, observed.unobserved(ex)...)
 			if emptyBefore.MatchString(ex) {
 				res.Problems = append(res.Problems, fmt.Sprintf("%q: nothing says what happens in between: write the step that changes the state", ex))
@@ -481,16 +506,136 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 
 // pageNamed: the one app path the requirement mentions ("" when it names none or several: then the model must say).
 func pageNamed(requirement string, known map[string]bool) string {
-	low, found := strings.ToLower(requirement), ""
+	low := strings.ToLower(requirement)
+	if m := pageLine.FindStringSubmatch(low); m != nil && known[m[1]] {
+		return m[1]
+	}
+	var hits []string
 	for k := range known {
 		if strings.HasPrefix(k, "/") && len(k) > 1 && strings.Contains(low, k) {
-			if found != "" {
-				return ""
-			}
-			found = k
+			hits = append(hits, k)
 		}
 	}
+	found := ""
+	for _, k := range hits {
+		inside := false // "/cobro" is inside "/cobro_ordenes": only the longer one is named
+		for _, o := range hits {
+			if o != k && strings.Contains(o, k) {
+				inside = true
+			}
+		}
+		if inside {
+			continue
+		}
+		if found != "" {
+			return ""
+		}
+		found = k
+	}
 	return found
+}
+
+var pageLine = regexp.MustCompile(`(?m)^\s*page:\s*(/\S*)`)
+
+// envPrompt: the variable names the project's .env defines (names only, never values), so a [NAME] the model writes is real.
+func envPrompt(envKeys map[string]bool) string {
+	if len(envKeys) == 0 {
+		return ""
+	}
+	return "Variables in the app's .env (a typed value is written as [NAME] with one of these exact names): " + strings.Join(sortedKeys(envKeys), ", ") + "\n"
+}
+
+func sortedKeys(m map[string]bool) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// spineResults: the result texts the spine settled (a recorded change a person picked), which a case may check.
+func spineResults(s Spine) string {
+	var b strings.Builder
+	for _, it := range s.Items {
+		if it.Kind == "result" && it.Status != "dropped" {
+			b.WriteString(strings.ToLower(it.Name) + "\n")
+		}
+	}
+	return b.String()
+}
+
+var selectStep = regexp.MustCompile("^Select (.+?) `([^`]+)`")
+
+// offSpine: the spine's answered options are the only ones a case may pick for that dropdown, and a case whose name
+// says one of them must pick that one (a case named for Suburbia that selects LIVR tests the wrong store).
+func offSpine(d Draft, s Spine, els []CrawlElement) []string {
+	allowed := map[string][]SpineItem{} // dropdown -> its settled options
+	for _, it := range s.Items {
+		if it.Kind == "option" && (it.Status == "matched" || it.Status == "kept") {
+			allowed[it.Of] = append(allowed[it.Of], it)
+		}
+	}
+	var out []string
+	for dd, opts := range allowed {
+		var picked []string
+		for _, st := range d.Steps {
+			m := selectStep.FindStringSubmatch(st)
+			if m == nil || strings.HasPrefix(m[2], "[") || !selectsFrom(m[1], m[2], dd, els) {
+				continue
+			}
+			picked = append(picked, m[2])
+			if !optionIn(opts, m[2]) {
+				out = append(out, fmt.Sprintf("%q: the page's spine settles %q as %s, so %q is not one of its options here", st, dd, optionNames(opts), m[2]))
+			}
+		}
+		name := plainKey(d.Name)
+		for _, o := range opts {
+			said := o.Said
+			if said == "" {
+				said = o.Name
+			}
+			if !wordIn(name, plainKey(said)) || optionIn([]SpineItem{o}, picked...) {
+				continue
+			}
+			out = append(out, fmt.Sprintf("the case is named for %q, which the spine settles as option %q of %q, but its steps do not select it", said, o.Name, dd))
+		}
+	}
+	return out
+}
+
+// selectsFrom: the step's dropdown is dd, by its name or because dd's options on the page hold the value.
+func selectsFrom(target, value, dd string, els []CrawlElement) bool {
+	if sameName(target, dd) {
+		return true
+	}
+	if e := findElement(els, dd); e != nil {
+		return matchName(e.Options, value) != ""
+	}
+	return false
+}
+
+func optionIn(opts []SpineItem, values ...string) bool {
+	for _, o := range opts {
+		for _, v := range values {
+			if plainKey(o.Name) == plainKey(v) || o.Said != "" && plainKey(o.Said) == plainKey(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func optionNames(opts []SpineItem) string {
+	var n []string
+	for _, o := range opts {
+		n = append(n, strconv.Quote(o.Name))
+	}
+	return strings.Join(n, " or ")
+}
+
+func wordIn(text, word string) bool {
+	return word != "" && regexp.MustCompile(`(^|\W)`+regexp.QuoteMeta(word)+`(\W|$)`).MatchString(text)
 }
 
 // LoadDesign reads a saved run ("last" = the newest), so what is created in Jira is exactly what was reviewed.
@@ -660,7 +805,11 @@ func unsourced(step string, envKeys map[string]bool) []string {
 	var out []string
 	for _, m := range bracketName.FindAllStringSubmatch(step, -1) {
 		if !envKeys[m[1]] {
-			out = append(out, fmt.Sprintf("%q: [%s] has no source: add %s to the project's .env", step, m[1], m[1]))
+			hint := ""
+			if near := closest(sortedKeys(envKeys), m[1], 1); len(near) > 0 {
+				hint = fmt.Sprintf(" (the .env has %s: did you mean [%s]?)", near[0], near[0])
+			}
+			out = append(out, fmt.Sprintf("%q: [%s] has no source: add %s to the project's .env%s", step, m[1], m[1], hint))
 		}
 	}
 	return out
@@ -807,6 +956,35 @@ var caseKeyPrefix = regexp.MustCompile(`^[A-Z][A-Z0-9]*-\d+[:\s]+`)
 // errorExpected: an expected error the requirement never mentions is invented, so it is refused.
 var errorExpected = regexp.MustCompile(`(?i)\berror\b|alert|toast`)
 var errorWords = regexp.MustCompile(`(?i)error|alerta|mensaje|toast|falla|rechaz`)
+
+var pageShows = regexp.MustCompile(`^The page shows "([^"]+)"\.?$`)
+
+// pressedOnly: a case that presses something must check what the press produced. "The page shows X" is refused when the
+// steps press X, or when the case presses something and X is neither typed by a step nor named by the requirement.
+func pressedOnly(expected string, steps []string, lowRequirement string) []string {
+	m := pageShows.FindStringSubmatch(strings.TrimSpace(expected))
+	if m == nil {
+		return nil
+	}
+	x := m[1]
+	word := regexp.MustCompile(`(?i)(^|\W)` + regexp.QuoteMeta(x) + `(\W|$)`) // "Ver" is not part of "Liverpool"
+	pressed, typed := false, false
+	for _, st := range steps {
+		if strings.HasPrefix(st, "Click") {
+			pressed = true
+			if strings.Contains(st, `"`+x+`"`) {
+				return []string{fmt.Sprintf("%q: the steps already click %q, so this proves nothing: expect what the click produces (a value the steps typed, or a result on the page)", expected, x)}
+			}
+		}
+		if word.MatchString(st) {
+			typed = true
+		}
+	}
+	if pressed && !typed && !word.MatchString(lowRequirement) {
+		return []string{fmt.Sprintf("%q: the case presses something, but this check names neither a value it typed nor text the requirement names, so it proves nothing about the result", expected)}
+	}
+	return nil
+}
 
 // unrequested: an expected error that the requirement does not describe.
 func unrequested(expected, lowRequirement string) []string {

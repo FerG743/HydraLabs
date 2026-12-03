@@ -157,7 +157,7 @@ func (b *Bridge) Resolve(role, want, page string) (el CrawlElement, ok bool) {
 			continue
 		}
 		for _, e := range pg.Elements {
-			if !inRoles(role, e) || !e.Stable || seen[e.Locator] {
+			if !inRoles(role, e) || !(e.Stable || e.Strategy == "nth") || seen[e.Locator] {
 				continue
 			}
 			g, n := b.score(want, e)
@@ -174,6 +174,9 @@ func (b *Bridge) Resolve(role, want, page string) (el CrawlElement, ok bool) {
 	}
 	if len(exact) == 1 {
 		return exact[0], true
+	}
+	if first, ok := firstRepeat(exact); ok {
+		return first, true
 	}
 	if len(full) == 1 && role != "button" { // a field's label is wordy; a button that only contains the words is another button
 		return full[0], true
@@ -194,6 +197,30 @@ func (b *Bridge) Resolve(role, want, page string) (el CrawlElement, ok bool) {
 		return el, false
 	}
 	return cands[i], true
+}
+
+// nthMark joins a repeated control's shared locator to its position among the visible ones (the crawl writes it).
+const nthMark = " >> visible=true >> nth="
+
+// firstRepeat: when every exact match is one repeated control (ten "Ver" buttons, one per row), a step that names it
+// without saying which means the first one; rows have no identity of their own, so position is all there is.
+// shortcut: always the first; a step that names a row ("Ver" of order X) needs the renderer to scope by row, when one asks for it.
+func firstRepeat(cands []CrawlElement) (CrawlElement, bool) {
+	if len(cands) < 2 {
+		return CrawlElement{}, false
+	}
+	base, _, _ := strings.Cut(cands[0].Locator, nthMark)
+	var first CrawlElement
+	for _, e := range cands {
+		b, n, ok := strings.Cut(e.Locator, nthMark)
+		if !ok || b != base {
+			return CrawlElement{}, false
+		}
+		if n == "0" {
+			first = e
+		}
+	}
+	return first, first.Locator != ""
 }
 
 // Bridge reads the generated locators file, resolves every guess it can, and returns the new confirmations.

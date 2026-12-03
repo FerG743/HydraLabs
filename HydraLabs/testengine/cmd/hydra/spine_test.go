@@ -145,7 +145,7 @@ func TestNamingTheDropdownRechecksItsOptions(t *testing.T) {
 }
 
 func TestPhraseNobodyListedIsAskedAndAnswered(t *testing.T) {
-	gaps := uncoveredPhrases("charges with the button Cobrar, then shows the results", []SpineItem{{Kind: "button", Name: "Cobrar"}})
+	gaps := uncoveredPhrases("charges with the button Cobrar, then shows the results", []string{"Cobrar"})
 	if len(gaps) != 2 || !strings.Contains(gaps[1], "results") {
 		t.Fatalf("the phrase no item covers should be a gap, got %q", gaps)
 	}
@@ -266,5 +266,80 @@ func TestRecordChoicesPutTheOutcomeFirst(t *testing.T) {
 	got := recordChoices(rec)
 	if len(got) < 2 || got[0] != "1 · 9800074297 · LIVR · Orden no válida: tiene un SKU cancelado (CAN)" {
 		t.Fatalf("the outcome should be the first choice, got %q", got)
+	}
+}
+
+// A missing dropdown is asked about with the page's dropdowns, even when many other names are on the page.
+func TestMissingDropdownOffersThePagesDropdowns(t *testing.T) {
+	els := []CrawlElement{{Role: "combobox", Name: "Ingresa la tienda", Options: []string{"LIVR", "SBB"}}}
+	for i := 1; i <= 20; i++ {
+		els = append(els, CrawlElement{Role: "button", Name: fmt.Sprintf("Slide %d", i)})
+	}
+	got := checkItem(SpineItem{ID: "S1", Kind: "dropdown", Name: "store"}, els)
+	if got.Status != "question" || !containsString(got.Options, "Ingresa la tienda") {
+		t.Fatalf("the store dropdown must be offered as a choice, got %+v", got)
+	}
+}
+
+// The same description is not sent to the model again: it would list the same sentence differently.
+func TestSameDescriptionKeepsTheSpine(t *testing.T) {
+	calls := 0
+	lm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"items\":[{\"kind\":\"button\",\"name\":\"Cobrar\"},{\"kind\":\"field\",\"name\":\"Cobrar\"}]}"}}]}`)
+	}))
+	defer lm.Close()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "App.crawl.json"), []byte(`{"pages":[{"url":"http://x/cobro","elements":[{"role":"button","name":"Cobrar"}]}]}`), 0o644)
+	c := Config{Out: dir, AppMap: dir, App: "App", Model: "m", LMURL: lm.URL}
+	s, err := c.BuildSpine("/cobro", "con el boton Cobrar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Items) != 1 {
+		t.Fatalf("one name listed under two kinds is one item, got %+v", s.Items)
+	}
+	if _, err := c.BuildSpine("/cobro", "con el boton Cobrar"); err != nil || calls != 1 {
+		t.Fatalf("the same description must not ask the model again (calls=%d, err=%v)", calls, err)
+	}
+	if _, err := c.BuildSpine("/cobro", "con el boton Cobrar y nada mas"); err != nil || calls != 2 {
+		t.Fatalf("a new description asks again (calls=%d, err=%v)", calls, err)
+	}
+	if _, err := os.Stat(c.spinePath("/cobro") + ".prev"); err != nil {
+		t.Fatal("the previous spine should be kept next to the new one")
+	}
+}
+
+// A piece of the description is covered by the name the description said, even after the crawl renamed the item.
+func TestPhrasesCoveredBySaidNamesAndJoinWords(t *testing.T) {
+	if got := uncoveredPhrases("selecciona tienda, en liverpool", []string{"tienda", "Liverpool", "LIVR"}); len(got) != 0 {
+		t.Fatalf("nothing is uncovered, got %q", got)
+	}
+	if got := uncoveredPhrases("cobra, en sucursales nuevas", []string{"cobra"}); len(got) != 1 || got[0] != "sucursales nuevas" {
+		t.Fatalf("a leading join word is not part of the phrase, got %q", got)
+	}
+}
+
+// Reopening asks again with the crawl's choices now, and the answer is cleared.
+func TestReopenAsksAgainWithFreshChoices(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "App.crawl.json"), []byte(`{"pages":[{"url":"http://x/cobro","elements":[{"role":"combobox","name":"Ingresa la tienda","options":["LIVR"]}]}]}`), 0o644)
+	c := Config{Out: dir, AppMap: dir, App: "App"}
+	writeJSON(c.spinePath("/cobro"), Spine{Page: "/cobro", Items: []SpineItem{
+		{ID: "S1", Kind: "dropdown", Name: "Otra cosa", Said: "store", Status: "matched", Answer: "Otra cosa", Options: []string{"Otra cosa", notOnPage, keepAsIs}},
+		{ID: "S2", Kind: "precondition", Name: "monto alto", Said: "monto alto", Status: "matched", Answer: "add as precondition", Options: []string{"add as field", notNeeded}},
+	}})
+	s, err := c.ReopenSpine("/cobro", "S1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it := s.Items[0]; it.Status != "question" || it.Answer != "" || it.Name != "store" || !containsString(it.Options, "Ingresa la tienda") || it.ID != "S1" {
+		t.Fatalf("reopened item: %+v", it)
+	}
+	if s, _ = c.ReopenSpine("/cobro", "S2"); s.Items[1].Kind != "phrase" || s.Items[1].Status != "question" {
+		t.Fatalf("a reopened phrase is asked as a phrase again, got %+v", s.Items[1])
+	}
+	if _, err := c.ReopenSpine("/cobro", "S1"); err == nil {
+		t.Fatal("an open question cannot be reopened")
 	}
 }

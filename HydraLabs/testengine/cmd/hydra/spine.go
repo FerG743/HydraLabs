@@ -1,16 +1,14 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
-	"time"
 )
 
 // spine.go: a page's spine, made from a plain-language description of what the page does. Each item is checked
@@ -34,6 +32,7 @@ type Spine struct {
 	Page        string      `json:"page"`
 	Description string      `json:"description"`
 	Items       []SpineItem `json:"items"`
+	Changes     []string    `json:"changes,omitempty"` // what a re-description changed; set on the reply, never saved
 }
 
 const (
@@ -95,10 +94,14 @@ func spinePrompt(s Spine) string {
 			fmt.Fprintf(&b, "  precondition: %s\n", it.Name)
 			continue
 		}
+		called := ""
+		if it.Said != "" && plainKey(it.Said) != plainKey(it.Name) && !strings.HasPrefix(it.Said, "recording: ") {
+			called = fmt.Sprintf(" (the description calls it %q: use %q)", it.Said, it.Name)
+		}
 		if it.Kind == "option" {
-			fmt.Fprintf(&b, "  option %q of the dropdown %q\n", it.Name, it.Of)
+			fmt.Fprintf(&b, "  option %q of the dropdown %q%s\n", it.Name, it.Of, called)
 		} else {
-			fmt.Fprintf(&b, "  %s %q\n", it.Kind, it.Name)
+			fmt.Fprintf(&b, "  %s %q%s\n", it.Kind, it.Name, called)
 		}
 	}
 	if b.Len() == 0 {
@@ -114,7 +117,12 @@ func (c Config) BuildSpine(page, description string) (Spine, error) {
 	if c.Model == "" || c.LMURL == "" {
 		return s, fmt.Errorf("the spine needs a model: set model in the profile or pass --model")
 	}
-	cr, err := c.loadCrawl()
+	prior, _ := c.loadSpine(page)
+	if prior.Description == description && len(prior.Items) > 0 { // the model lists the same sentence differently each time
+		prior.Changes = []string{"the description is unchanged: the spine is kept as it was (reopen an item to ask it again)"}
+		return prior, nil
+	}
+	cr, err := c.crawlForSpine()
 	if err != nil || cr == nil {
 		return s, fmt.Errorf("no crawl yet: run hydra crawl --project %s first", c.Project)
 	}
@@ -126,7 +134,6 @@ func (c Config) BuildSpine(page, description string) (Spine, error) {
 	if err != nil {
 		return s, err
 	}
-	prior, _ := c.loadSpine(page)
 	rename := map[string]string{} // a dropdown answered before keeps its answered name, so its options still find it
 	for _, l := range listed {
 		if l.Kind == "dropdown" {
@@ -140,28 +147,157 @@ func (c Config) BuildSpine(page, description string) (Spine, error) {
 			listed[i].Of = n
 		}
 	}
+	said := []string{}
 	for _, l := range listed {
+		said = append(said, l.Name, l.Of)
 		it := SpineItem{Kind: l.Kind, Name: l.Name, Of: l.Of}
 		if old, ok := sameItem(prior.Items, it); ok && old.Answer != "" {
-			s.Items = append(s.Items, old)
-			continue
+			it = old
+		} else {
+			it = checkItem(it, els)
 		}
-		s.Items = append(s.Items, checkItem(it, els))
+		if !duplicateItem(s.Items, it) {
+			s.Items = append(s.Items, it)
+		}
 	}
-	for _, phrase := range uncoveredPhrases(description, s.Items) {
+	for _, it := range s.Items {
+		said = append(said, it.Name, it.Said)
+	}
+	for _, phrase := range uncoveredPhrases(description, said) {
 		if old, ok := samePhrase(prior.Items, phrase); ok && old.Answer != "" {
 			s.Items = append(s.Items, old)
 			continue
 		}
 		s.Items = append(s.Items, phraseQuestion(phrase))
 	}
+	for _, old := range prior.Items { // a recording is not in the description, so a re-description must not lose it
+		if strings.HasPrefix(old.Said, "recording: ") {
+			s.Items = append(s.Items, old)
+		}
+	}
 	for i := range s.Items {
 		s.Items[i].ID = fmt.Sprintf("S%d", i+1)
 	}
-	if err := os.MkdirAll(filepath.Dir(c.spinePath(page)), 0o755); err != nil {
+	if len(prior.Items) > 0 { // the previous spine stays next to it, so a re-description is never a silent loss
+		if b, err := os.ReadFile(c.spinePath(page)); err == nil {
+			os.WriteFile(c.spinePath(page)+".prev", b, 0o644)
+		}
+	}
+	if err := writeJSON(c.spinePath(page), s); err != nil {
 		return s, err
 	}
-	return s, writeJSON(c.spinePath(page), s)
+	s.Changes = spineDiff(prior, s)
+	return s, nil
+}
+
+// duplicateItem: the same thing listed twice (one name under two kinds, or two description names that matched one element).
+func duplicateItem(items []SpineItem, it SpineItem) bool {
+	for _, o := range items {
+		if (o.Kind == "option") == (it.Kind == "option") && plainKey(o.Of) == plainKey(it.Of) && plainKey(o.Name) == plainKey(it.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// spineDiff: what a re-description added and removed, and every answer it lost (the person answered those by hand).
+func spineDiff(prior, now Spine) []string {
+	key := func(it SpineItem) string { return it.Kind + " " + strconv.Quote(it.Name) }
+	has := func(items []SpineItem, k string) bool {
+		for _, it := range items {
+			if key(it) == k {
+				return true
+			}
+		}
+		return false
+	}
+	var out []string
+	for _, o := range prior.Items {
+		if !has(now.Items, key(o)) {
+			if o.Answer != "" {
+				out = append(out, fmt.Sprintf("lost the answer %q to %s (the previous spine is kept next to it as .json.prev)", o.Answer, key(o)))
+			} else {
+				out = append(out, "removed "+key(o))
+			}
+		}
+	}
+	for _, n := range now.Items {
+		if !has(prior.Items, key(n)) {
+			out = append(out, "added "+key(n))
+		}
+	}
+	return out
+}
+
+// ReopenSpine asks an answered item again, with choices read from the crawl now (the old ones may have missed the real name).
+func (c Config) ReopenSpine(page, id string) (Spine, error) {
+	s, err := c.loadSpine(page)
+	if err != nil {
+		return s, fmt.Errorf("no spine for %s yet: describe the page first", page)
+	}
+	for i := range s.Items {
+		it := &s.Items[i]
+		if it.ID != id {
+			continue
+		}
+		if it.Status == "question" {
+			return s, fmt.Errorf("%s on %s is already open", id, page)
+		}
+		switch {
+		case containsString(it.Options, "add as field"): // it began as a phrase no item covered
+			*it = phraseQuestion(it.Said)
+		case strings.HasPrefix(it.Said, "recording: "): // a recording's choices come from its file, so they are kept
+			it.Kind, it.Name, it.Status, it.Answer = "state", "the result of the recorded action", "question", ""
+		default:
+			if it.Said != "" {
+				it.Name = it.Said
+			}
+			cr, _ := c.crawlForSpine()
+			var els []CrawlElement
+			if cr != nil {
+				els, _ = pageElements(cr, page)
+			}
+			fresh := SpineItem{Kind: it.Kind, Name: it.Name, Of: it.Of}
+			*it = askAbout(fresh, fmt.Sprintf("reopened: which %s is %q", fresh.Kind, fresh.Name), choicesFor(fresh, els))
+		}
+		it.ID = id
+		return s, writeJSON(c.spinePath(page), s)
+	}
+	return s, fmt.Errorf("no item %s on %s", id, page)
+}
+
+// choicesFor: the crawl names a question about the item offers (a dropdown's options, the page's dropdowns, or its names).
+func choicesFor(it SpineItem, els []CrawlElement) []string {
+	switch it.Kind {
+	case "option":
+		if dd := findElement(els, it.Of); dd != nil {
+			return dd.Options
+		}
+		return comboNames(els)
+	case "dropdown":
+		return comboNames(els)
+	}
+	return pageNameList(els)
+}
+
+// crawlForSpine: the crawl, with the options a person typed in for dropdowns the crawl could not open.
+func (c Config) crawlForSpine() (*Crawl, error) {
+	cr, err := c.loadCrawl()
+	if cr != nil {
+		withHandOptions(cr, loadHandOptions(c.handOptionsPath()))
+	}
+	return cr, err
+}
+
+func withHandOptions(cr *Crawl, hand map[string][]string) {
+	for p := range cr.Pages {
+		for e := range cr.Pages[p].Elements {
+			el := &cr.Pages[p].Elements[e]
+			if el.Role == "combobox" && len(el.Options) == 0 && len(hand[el.Name]) > 0 {
+				el.Options = hand[el.Name]
+			}
+		}
+	}
 }
 
 // AnswerSpine records a person's answer to one question and saves the spine. A crawl name makes the item matched
@@ -236,7 +372,8 @@ func checkItem(it SpineItem, els []CrawlElement) SpineItem {
 		it.Status = "matched"
 		return it
 	}
-	return askAbout(it, fmt.Sprintf("%s %q is not on this page", it.Kind, it.Name), pageNameList(els))
+	// a dropdown's choices are this page's dropdowns; other names would crowd them out
+	return askAbout(it, fmt.Sprintf("%s %q is not on this page", it.Kind, it.Name), choicesFor(it, els))
 }
 
 func askAbout(it SpineItem, text string, candidates []string) SpineItem {
@@ -365,24 +502,9 @@ type spineListed struct{ Kind, Name, Of string }
 
 // askSpine: the model's one job here is listing what the description says; the crawl check is code.
 func (c Config) askSpine(page, description string) ([]spineListed, error) {
-	body, _ := json.Marshal(map[string]any{"model": c.Model, "temperature": 0, "max_tokens": 2000, "reasoning_effort": "none",
-		"messages": []map[string]string{
-			{"role": "system", "content": spineRules},
-			{"role": "user", "content": fmt.Sprintf("Page: %s\n\nDescription:\n%s\n\nAnswer ONLY with the JSON object.", page, description)}}})
-	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Post(c.LMURL+"/chat/completions", "application/json", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("the model is not reachable at %s: %w", c.LMURL, err)
-	}
-	defer resp.Body.Close()
-	var r struct {
-		Choices []struct{ Message struct{ Content string } }
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil || len(r.Choices) == 0 {
-		return nil, fmt.Errorf("the model gave no answer (status %d)", resp.StatusCode)
-	}
 	var out struct{ Items []spineListed }
-	if err := json.Unmarshal([]byte(closeJSON(r.Choices[0].Message.Content)), &out); err != nil {
-		return nil, fmt.Errorf("the model's answer is not the agreed JSON (%v): %.300s", err, r.Choices[0].Message.Content)
+	if _, _, err := c.askJSON(spineRules, fmt.Sprintf("Page: %s\n\nDescription:\n%s\n\nAnswer ONLY with the JSON object.", page, description), 2000, &out); err != nil {
+		return nil, err
 	}
 	var items []spineListed
 	for _, it := range out.Items {
@@ -417,11 +539,16 @@ func (c Config) askSpine(page, description string) ([]spineListed, error) {
 }
 
 func (c Config) printSpine(s Spine) {
+	for _, ch := range s.Changes {
+		fmt.Println("  changed: " + ch)
+	}
 	fmt.Printf("spine for %s: %d item(s)\n", s.Page, len(s.Items))
 	for _, it := range s.Items {
 		fmt.Printf("  %s %-8s %q  %s\n", it.ID, it.Kind, it.Name, it.Status)
 		if it.Question != "" && it.Answer == "" {
 			fmt.Printf("      %s\n      choices: %s\n", it.Question, strings.Join(it.Options, " | "))
+		} else if it.Answer != "" {
+			fmt.Printf("      answered %q (hydra design --page %s --reopen %s asks it again)\n", it.Answer, s.Page, it.ID)
 		}
 	}
 	if open := openQuestions(s); len(open) > 0 {
@@ -431,7 +558,7 @@ func (c Config) printSpine(s Spine) {
 
 // recheckOptions: an option waiting on a dropdown that was just named gets checked against that dropdown's options.
 func (c Config) recheckOptions(s *Spine, oldName, newName string) {
-	cr, err := c.loadCrawl()
+	cr, err := c.crawlForSpine()
 	if err != nil || cr == nil {
 		return
 	}
@@ -466,17 +593,21 @@ func contentWords(s string) []string {
 	return out
 }
 
-// uncoveredPhrases: the pieces of the description that say something no item covers.
-func uncoveredPhrases(description string, items []SpineItem) []string {
+// leadingJoin: a connecting word left at the start of a piece ("en liverpool" after a comma).
+var leadingJoin = regexp.MustCompile(`(?i)^(?:y|o|en|con|and|or|with)\s+`)
+
+// uncoveredPhrases: the pieces of the description that say something none of the names covers (the names as the
+// description said them, and as the crawl matched them).
+func uncoveredPhrases(description string, names []string) []string {
 	var out []string
 	for _, chunk := range phraseSplit.Split(description, -1) {
-		chunk = strings.TrimSpace(chunk)
+		chunk = leadingJoin.ReplaceAllString(strings.TrimSpace(chunk), "")
 		if chunk == "" || len(contentWords(chunk)) == 0 {
 			continue
 		}
 		covered := false
-		for _, it := range items {
-			for _, w := range contentWords(it.Name) {
+		for _, n := range names {
+			for _, w := range contentWords(n) {
 				if strings.Contains(plainKey(chunk), w) {
 					covered = true
 				}
@@ -506,7 +637,7 @@ func samePhrase(items []SpineItem, phrase string) (SpineItem, bool) {
 
 // checkNow: the item checked against the page's crawl now (a person's "add as" answer).
 func (c Config) checkNow(it SpineItem, page string) SpineItem {
-	cr, err := c.loadCrawl()
+	cr, err := c.crawlForSpine()
 	if err != nil || cr == nil {
 		it.Status = "unchecked"
 		return it

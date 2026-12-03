@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -212,5 +213,75 @@ func TestTheRequirementCannotSmuggleInPagesSecretsOrRepeats(t *testing.T) {
 	// an ENV:NAME pointer is allowed (the value stays in .env); the outside page is still refused
 	if d.Drafts[2].OK || !strings.Contains(p, "not a page of the app") || strings.Contains(p, "secrets are never test data") {
 		t.Errorf("values the requirement mentions still cannot be an outside page; a pointer is fine: %v", d.Drafts[2].Problems)
+	}
+}
+
+// An expected result that only checks the control the steps press proves nothing, so it is refused.
+func TestPressedOnlyRefusesACheckOfTheClickedControl(t *testing.T) {
+	steps := []string{"Navigate to `/cobro_ordenes`.", "Click \"Procesar\"."}
+	if got := pressedOnly(`The page shows "Procesar".`, steps, "cobro de ordenes"); len(got) != 1 {
+		t.Fatalf("a check of the pressed button must be refused, got %v", got)
+	}
+	if got := pressedOnly(`The page shows "Resultado de la orden".`, steps, "muestra el resultado de la orden"); len(got) != 0 {
+		t.Fatalf("a check of what the action produced must pass, got %v", got)
+	}
+	if got := pressedOnly(`The page shows "Ver".`, steps, "en liverpool y muestra resultados"); len(got) != 1 {
+		t.Fatalf("a check of an unnamed control after a press must be refused, got %v", got)
+	}
+	if got := pressedOnly(`The page shows "[ORDER_NUMBER]".`, []string{"Enter número de orden `[ORDER_NUMBER]`.", "Click \"Procesar\"."}, "cobro"); len(got) != 0 {
+		t.Fatalf("a check of the typed value must pass, got %v", got)
+	}
+}
+
+// The spine's answered options bind the drafts: no other option of that dropdown, and a case named for one selects it.
+func TestOffSpineRefusesTheWrongStore(t *testing.T) {
+	els := []CrawlElement{{Role: "combobox", Name: "Ingresa la tienda", Options: []string{"LIVR", "SBB"}}}
+	s := Spine{Items: []SpineItem{{Kind: "option", Name: "SBB", Said: "Suburbia", Of: "Ingresa la tienda", Status: "matched"}}}
+	wrong := Draft{Name: "Cobro en Suburbia", Steps: []string{"Navigate to `/cobro`.", "Select store `LIVR`."}}
+	if got := offSpine(wrong, s, els); len(got) != 2 {
+		t.Fatalf("an unsettled option and a name it does not select are both refused, got %q", got)
+	}
+	right := Draft{Name: "Cobro en Suburbia", Steps: []string{"Navigate to `/cobro`.", "Select store `SBB`."}}
+	if got := offSpine(right, s, els); len(got) != 0 {
+		t.Fatalf("the settled option passes, got %q", got)
+	}
+	if got := offSpine(wrong, Spine{}, els); len(got) != 0 {
+		t.Fatalf("no spine, nothing to refuse, got %q", got)
+	}
+}
+
+// A path inside a longer named path does not make the page ambiguous; a Page: line wins.
+func TestPageNamedPrefersTheLongerPathAndThePageLine(t *testing.T) {
+	known := map[string]bool{"/cobro": true, "/cobro_ordenes": true, "/spdh": true}
+	if got := pageNamed("Page: /cobro_ordenes\nCobra la orden", known); got != "/cobro_ordenes" {
+		t.Fatalf("got %q", got)
+	}
+	if got := pageNamed("Pasa en /cobro_ordenes", known); got != "/cobro_ordenes" {
+		t.Fatalf("got %q", got)
+	}
+	if got := pageNamed("De /cobro_ordenes a /spdh", known); got != "" {
+		t.Fatalf("two pages named is ambiguous, got %q", got)
+	}
+}
+
+// A [NAME] .env lacks names the closest key; malformed JSON is sent back once and the second answer is used.
+func TestUnsourcedHintAndJSONRetry(t *testing.T) {
+	got := unsourced("Enter orden `[ORDER_NUM_10]`.", map[string]bool{"ORDER_NUMBER": true, "QA_CARD": true})
+	if len(got) != 1 || !strings.Contains(got[0], "[ORDER_NUMBER]") {
+		t.Fatalf("the hint should name ORDER_NUMBER, got %q", got)
+	}
+	calls := 0
+	lm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"items\": [oops"}}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"items\":[]}"}}]}`)
+	}))
+	defer lm.Close()
+	var out struct{ Items []spineListed }
+	if _, _, err := (Config{Model: "m", LMURL: lm.URL}).askJSON("s", "u", 10, &out); err != nil || calls != 2 {
+		t.Fatalf("one retry should recover (calls=%d, err=%v)", calls, err)
 	}
 }

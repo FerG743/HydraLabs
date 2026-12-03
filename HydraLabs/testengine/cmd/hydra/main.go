@@ -339,17 +339,27 @@ func main() {
 		describe := fs.String("describe", "", "describe the page in any words (or @file): its items become the spine, checked against the crawl")
 		answer := fs.String("answer", "", "answer one question of the page's spine: ID=choice (e.g. S3=Liverpool)")
 		recordFile := fs.String("record", "", "a recording from hydra record: its changes become choices for the page's result")
+		reopen := fs.String("reopen", "", "ask one answered item of the page's spine again, with fresh choices from the crawl (e.g. S1)")
 		fs.Parse(os.Args[2:])
 		if err = cfg.requireHome(); err != nil {
 			break
 		}
-		if *describe != "" || *answer != "" || *recordFile != "" {
+		if *describe != "" || *answer != "" || *recordFile != "" || *reopen != "" {
 			if *page == "" {
 				err = fmt.Errorf("--describe and --answer need --page (e.g. --page /cobro)")
 				break
 			}
 			if *recordFile != "" {
 				s, e := cfg.RecordSpine(*page, expand(*recordFile))
+				if e != nil {
+					err = e
+					break
+				}
+				cfg.printSpine(s)
+				break
+			}
+			if *reopen != "" {
+				s, e := cfg.ReopenSpine(*page, strings.TrimSpace(*reopen))
 				if e != nil {
 					err = e
 					break

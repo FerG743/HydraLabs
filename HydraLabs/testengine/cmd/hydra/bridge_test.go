@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -179,5 +181,25 @@ func TestTheBridgeReadsThePageFromTheLocatorName(t *testing.T) {
 	}
 	if found.Widgets["mensaje"] != "combobox" {
 		t.Errorf("a custom combobox is still flagged by its field name, page or not: %v", found.Widgets)
+	}
+}
+
+// A repeated control (one "Ver" per row) resolves to its first copy; repeats of two different controls do not.
+func TestARepeatedControlResolvesToItsFirstCopy(t *testing.T) {
+	cr := &Crawl{}
+	nth := func(i int) CrawlElement {
+		return CrawlElement{Role: "button", Name: "Ver", Strategy: "nth", Locator: `role=button[name="Ver"]` + nthMark + fmt.Sprint(i)}
+	}
+	cr.Pages = append(cr.Pages, struct {
+		URL      string
+		Elements []CrawlElement
+	}{Elements: []CrawlElement{nth(1), nth(0), nth(2)}})
+	el, ok := (&Bridge{Crawl: cr}).Resolve("button", "Ver", "")
+	if !ok || !strings.HasSuffix(el.Locator, "nth=0") {
+		t.Fatalf("the first Ver should be chosen, got %+v %v", el, ok)
+	}
+	other := CrawlElement{Role: "button", Name: "Ver", Strategy: "nth", Locator: `[data-testid="dot"]` + nthMark + "0"}
+	if _, ok := firstRepeat([]CrawlElement{nth(0), other}); ok {
+		t.Fatal("copies of two different controls are not one repeated control")
 	}
 }

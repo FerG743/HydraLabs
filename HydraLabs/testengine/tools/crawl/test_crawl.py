@@ -2,7 +2,7 @@
 import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from crawl import best_locator, path_under  # noqa: E402
+from crawl import annotate, best_locator, path_under  # noqa: E402
 
 
 def b(**k):
@@ -98,3 +98,30 @@ def test_the_panel_buttons_are_still_opened():
     import crawl
     for name in ("Configurar servidor", "Diccionario", "Config", "Aprobada", "Aplicar a todos"):
         assert not (crawl.SEND_WORDS.search(name) or crawl.PANEL_SKIP.search(name)), name
+
+
+class FakePage:
+    """Counts what Playwright would match: only the visible copies, given here per base locator."""
+    def __init__(self, counts):
+        self.counts = counts
+
+    def locator(self, sel):
+        base = sel.split(" >> ")[0]
+        return type("L", (), {"count": lambda _: self.counts.get(base, 0)})()
+
+
+def els(*names):
+    return [{"testid": "", "id": "", "role": "button", "name": n, "tag": "button", "type": ""} for n in names]
+
+
+def test_repeated_controls_get_their_visible_position():
+    got = annotate(els("Ver", "Ver", "Cobrar"), FakePage({'role=button[name="Ver"]': 2}))
+    assert [e["locator"] for e in got] == ['role=button[name="Ver"] >> visible=true >> nth=0',
+                                           'role=button[name="Ver"] >> visible=true >> nth=1', 'role=button[name="Cobrar"]']
+    assert all(e["unique"] for e in got) and [e["stable"] for e in got] == [False, False, True]  # a position is still weak
+
+
+def test_a_count_playwright_disagrees_with_leaves_the_control_shared():
+    got = annotate(els("Ver", "Ver"), FakePage({'role=button[name="Ver"]': 3}))  # a hidden or looser match: the index would be wrong
+    assert [e["unique"] for e in got] == [False, False] and ">>" not in got[0]["locator"]
+    assert [e["unique"] for e in annotate(els("Ver", "Ver"))] == [False, False]  # no page: nothing to check against

@@ -151,6 +151,25 @@ func (c Config) designView() http.Handler {
 		}
 		reply(200, s)
 	})
+	mux.HandleFunc("/api/reopen", func(w http.ResponseWriter, r *http.Request) { // ask an answered spine item again
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(code int, v any) { w.WriteHeader(code); json.NewEncoder(w).Encode(v) }
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			reply(405, map[string]string{"error": "POST JSON only"})
+			return
+		}
+		var in struct{ Page, ID string }
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		s, err := c.ReopenSpine(in.Page, in.ID)
+		if err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		reply(200, s)
+	})
 	mux.HandleFunc("/api/answer", func(w http.ResponseWriter, r *http.Request) { // one answer to a spine question
 		w.Header().Set("Content-Type", "application/json")
 		reply := func(code int, v any) { w.WriteHeader(code); json.NewEncoder(w).Encode(v) }
@@ -242,7 +261,9 @@ function renderInputs(){
   const nIncomplete=mine.filter(i=>i.incomplete).length;
   const loose=qsNow.filter(q=>!mine.some(i=>sameName(i.name,q.name)));
   const top=loose.length?'<div class=card><b>Questions for this page</b> <small>the description names these; the crawl does not have them</small>'+loose.map(q=>'<div><small>'+esc(q.kind)+'</small> <div class=bad>? '+esc(q.question)+'</div>'+questionChoice(q)+'</div>').join('')+'</div>':'';
-  $('inputsBody').innerHTML=(nIncomplete?'<p class=bad>'+nIncomplete+' input'+(nIncomplete>1?'s':'')+' on this page need a look (marked ⚠)</p>':'<p><small>every input here has what it needs</small></p>')+top+html;
+  const done=answeredQs(page);
+  const answered=done.length?'<details class=card><summary><b>Answered</b> <small>'+done.length+' item(s); reopen one to ask it again with fresh choices</small></summary>'+done.map(q=>'<div><small>'+esc(q.id)+' '+esc(q.kind)+'</small> '+esc(q.said||q.name)+' → <b>'+esc(q.answer)+'</b> <button onclick="reopenQ(\''+esc(q.id)+'\')">Reopen</button></div>').join('')+'</details>':'';
+  $('inputsBody').innerHTML=answered+(nIncomplete?'<p class=bad>'+nIncomplete+' input'+(nIncomplete>1?'s':'')+' on this page need a look (marked ⚠)</p>':'<p><small>every input here has what it needs</small></p>')+top+html;
 }
 function optionsEditor(i,k){
   if(i.field!=='combobox')return '';
@@ -262,6 +283,11 @@ async function saveOptions(k,name){
 const norm=s=>String(s).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
 function sameName(a,b){a=norm(a);b=norm(b);return a===b||(a.length>=4&&b.length>=4&&(a.includes(b)||b.includes(a)))}
 function openQs(page){const s=allSpines.find(x=>x.page===page);return s?(s.items||[]).filter(i=>i.status==='question'):[]}
+function answeredQs(page){const s=allSpines.find(x=>x.page===page);return s?(s.items||[]).filter(i=>i.answer&&i.status!=='question'):[]}
+async function reopenQ(id){
+  if(!confirm('Ask '+id+' again? Its answer is cleared.'))return;
+  try{await post('api/reopen',{page:$('pageSel').value,id:id});$('msg').textContent='reopened '+id;loadInputs()}catch(e){$('msg').textContent=e.message}
+}
 function questionChoice(q){return '<div><select id="a'+esc(q.id)+'">'+(q.options||[]).map(o=>'<option>'+esc(o)+'</option>').join('')+'</select> <button onclick="answerQ(\''+esc(q.id)+'\')">Answer</button></div>'}
 async function answerQ(id){
   try{
@@ -276,7 +302,7 @@ async function describe(){
   try{
     const s=await post('api/describe',{page:page,description:text});
     const n=(s.items||[]).filter(i=>i.status==='question').length;
-    $('msg').textContent='Saved the description: '+(s.items||[]).length+' item(s), '+n+' question(s) to answer.';
+    $('msg').textContent='Saved the description: '+(s.items||[]).length+' item(s), '+n+' question(s) to answer.'+((s.changes||[]).length?' Changed: '+s.changes.join('; '):'');
     loadInputs();
   }catch(e){$('msg').textContent=e.message}
 }

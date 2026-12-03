@@ -149,7 +149,45 @@ func (c Config) designView() http.Handler {
 			reply(400, map[string]string{"error": err.Error()})
 			return
 		}
-		reply(200, s)
+		reply(200, struct {
+			Spine
+			Missing []string `json:"missing"` // what the spine still lacks for a test
+		}{s, spineGaps(s)})
+	})
+	mux.HandleFunc("/api/inventory", func(w http.ResponseWriter, r *http.Request) { // what the crawl has on a page, to tick
+		w.Header().Set("Content-Type", "application/json")
+		items, err := c.pageInventory(r.URL.Query().Get("page"))
+		if err != nil {
+			w.WriteHeader(400)
+			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		json.NewEncoder(w).Encode(items)
+	})
+	mux.HandleFunc("/api/pick", func(w http.ResponseWriter, r *http.Request) { // the ticked items join the spine
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(code int, v any) { w.WriteHeader(code); json.NewEncoder(w).Encode(v) }
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			reply(405, map[string]string{"error": "POST JSON only"})
+			return
+		}
+		var in struct {
+			Page  string
+			Items []InventoryItem
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		s, err := c.PickItems(in.Page, in.Items)
+		if err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		reply(200, struct {
+			Spine
+			Missing []string `json:"missing"`
+		}{s, spineGaps(s)})
 	})
 	mux.HandleFunc("/api/reopen", func(w http.ResponseWriter, r *http.Request) { // ask an answered spine item again
 		w.Header().Set("Content-Type", "application/json")
@@ -212,6 +250,7 @@ small{color:#666}ol,ul{margin:4px 0 4px 20px;padding:0}
 <p><button class=go id=draft onclick=draft()>Draft cases</button> <button id=save onclick=save() disabled>Save passing drafts to cases/</button></p>
 <div class=card><b>Page</b> <small>the pages the crawl knows: picking one sets the requirement's Page line. In the requirement, type / to insert a name this page shows</small><div><select id=pageSel onchange=pickPage()></select></div></div>
 <div class=card><b>Describe this page</b> <small>what the page does, in any words. The fields, buttons and dropdown options it names are checked against the crawl; what the crawl does not have becomes a question beside its input</small><textarea id=desc placeholder="e.g. This page charges big-ticket orders: a 10-digit order number, a store dropdown with Suburbia or Liverpool, and it shows the results at the end"></textarea><div><button onclick=describe()>Save description</button></div></div>
+<div class=card><b>What the page has</b> <small>tick what this page uses; ticked items join the spine as matched, and anything the crawl lacks becomes a question</small><div id=inv>Choose a page to see its inventory.</div><div><button onclick=addPicked()>Add ticked</button></div></div>
 <div class=card><div id=msgBox></div><b>Inputs</b> <small>what the app shows: pick a value, or type one, then save it to .env (a name already in .env is never overwritten)</small><div id=inputsBody></div></div>
 <div id=msg></div><div id=out></div>
 <script>
@@ -295,6 +334,26 @@ async function answerQ(id){
     $('msg').textContent='answered '+id; loadInputs();
   }catch(e){$('msg').textContent=e.message}
 }
+var invItems=[];
+async function loadInventory(){
+  const page=$('pageSel').value;
+  if(!page){$('inv').textContent='Choose a page to see its inventory.';invItems=[];return}
+  const r=await fetch('api/inventory?page='+encodeURIComponent(page)); const j=await r.json();
+  if(!r.ok){$('inv').textContent=j.error;invItems=[];return}
+  invItems=j;
+  $('inv').innerHTML=j.map((it,k)=>'<div><label><input type=checkbox id=i'+k+'> '+esc(it.kind)+': '+esc(it.name)+(it.of?' <small>of '+esc(it.of)+'</small>':'')+'</label></div>').join('')||'The crawl has nothing on this page.';
+}
+async function addPicked(){
+  const page=$('pageSel').value;
+  const picks=invItems.filter((it,k)=>$('i'+k)&&$('i'+k).checked);
+  if(!picks.length){$('msg').textContent='Tick at least one item first.';return}
+  try{
+    const s=await post('api/pick',{page:page,items:picks});
+    const missing=(s.missing||[]).length?' Still missing: '+s.missing.join('; ')+'.':'';
+    $('msg').textContent='Added '+picks.length+' item(s).'+missing;
+    loadInputs();
+  }catch(e){$('msg').textContent=e.message}
+}
 async function describe(){
   const page=$('pageSel').value; const text=$('desc').value.trim();
   if(!page){$('msg').textContent='Choose a page first.';return}
@@ -302,8 +361,9 @@ async function describe(){
   try{
     const s=await post('api/describe',{page:page,description:text});
     const n=(s.items||[]).filter(i=>i.status==='question').length;
-    $('msg').textContent='Saved the description: '+(s.items||[]).length+' item(s), '+n+' question(s) to answer.'+((s.changes||[]).length?' Changed: '+s.changes.join('; '):'');
-    loadInputs();
+    const missing=(s.missing||[]).length?' Still missing: '+s.missing.join('; ')+'.':'';
+    $('msg').textContent='Saved the description: '+(s.items||[]).length+' item(s), '+n+' question(s) to answer.'+missing+((s.changes||[]).length?' Changed: '+s.changes.join('; '):'');
+    loadInputs(); loadInventory();
   }catch(e){$('msg').textContent=e.message}
 }
 function inputRow(i,k){
@@ -357,7 +417,7 @@ $('req').addEventListener('keydown', e=>{
 $('req').addEventListener('input', ()=>{ if(slashAt>=0) showSlash(); });
 $('req').addEventListener('blur', ()=>setTimeout(hideSlash,150));
 function pickPage(){
-  renderInputs();
+  renderInputs(); loadInventory();
   const path=$('pageSel').value; if(!path)return;
   const req=$('req'); const line='Page: '+path;
   const lines=req.value.split('\n');

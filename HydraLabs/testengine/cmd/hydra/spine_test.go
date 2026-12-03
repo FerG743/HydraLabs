@@ -343,3 +343,16 @@ func TestReopenAsksAgainWithFreshChoices(t *testing.T) {
 		t.Fatal("an open question cannot be reopened")
 	}
 }
+
+// Naming a dropdown renames the answered options that belong to it, so the draft checks find the dropdown.
+func TestNamingTheDropdownRenamesAnsweredOptions(t *testing.T) {
+	s := Spine{Page: "/cobro_ordenes", Items: []SpineItem{
+		{ID: "S1", Kind: "dropdown", Name: "store", Status: "question"},
+		{ID: "S2", Kind: "option", Name: "SBB", Of: "store", Status: "matched", Answer: "SBB"},
+	}}
+	c := Config{Out: t.TempDir()}
+	c.recheckOptions(&s, "store", "Ingresa la tienda")
+	if s.Items[1].Of != "Ingresa la tienda" || s.Items[1].Status != "matched" {
+		t.Fatalf("an answered option must follow the new dropdown name and stay answered, got %+v", s.Items[1])
+	}
+}

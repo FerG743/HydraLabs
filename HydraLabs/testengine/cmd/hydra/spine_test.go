@@ -34,6 +34,14 @@ func TestCheckItemMatchesOrAsks(t *testing.T) {
 	}
 }
 
+func TestAnswerMustBeAChoice(t *testing.T) {
+	c := Config{Out: t.TempDir()}
+	writeJSON(c.spinePath("/cobro"), Spine{Page: "/cobro", Items: []SpineItem{{ID: "S1", Kind: "option", Name: "Suburbia", Status: "question", Question: "x", Options: []string{"LIVR", notOnPage}}}})
+	if _, err := c.AnswerSpine("/cobro", "S1", "x"); err == nil {
+		t.Fatal("an answer that is not a choice should be refused")
+	}
+}
+
 func TestAnswerSpineSettlesTheQuestion(t *testing.T) {
 	c := Config{Out: t.TempDir()}
 	s := Spine{Page: "/cobro", Items: []SpineItem{
@@ -121,7 +129,7 @@ func TestNamingTheDropdownRechecksItsOptions(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "App.crawl.json"), []byte(crawl), 0o644)
 	c := Config{Out: dir, AppMap: dir, App: "App"}
 	writeJSON(c.spinePath("/cobro"), Spine{Page: "/cobro", Items: []SpineItem{
-		{ID: "S1", Kind: "dropdown", Name: "store", Status: "question", Question: "x", Options: []string{"Slide 1", notOnPage, keepAsIs}},
+		{ID: "S1", Kind: "dropdown", Name: "store", Status: "question", Question: "x", Options: []string{"Slide 1", "Ingresa la tienda", notOnPage, keepAsIs}},
 		{ID: "S2", Kind: "option", Name: "Suburbia", Of: "store", Status: "question", Question: "x", Options: []string{notOnPage, keepAsIs}},
 	}})
 	got, err := c.AnswerSpine("/cobro", "S1", "Ingresa la tienda")
@@ -176,5 +184,87 @@ func TestAnswerSurvivesARedescription(t *testing.T) {
 	prior, _ := c.loadSpine("/cobro")
 	if old, ok := sameItem(prior.Items, SpineItem{Kind: "dropdown", Name: "store"}); !ok || old.Answer != "Ingresa la tienda" {
 		t.Fatalf("a re-described dropdown should find its answer, got %+v %v", old, ok)
+	}
+}
+
+func TestPreconditionAnswerBecomesAStartingRule(t *testing.T) {
+	c := Config{Out: t.TempDir()}
+	writeJSON(c.spinePath("/cobro"), Spine{Page: "/cobro", Items: []SpineItem{withID(phraseQuestion("formato numerico de 10 posiciones"), "S1")}})
+	got, err := c.AnswerSpine("/cobro", "S1", "add as precondition")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Items[0].Kind != "precondition" || got.Items[0].Status != "matched" || len(openQuestions(got)) != 0 {
+		t.Fatalf("a precondition answer should settle the phrase as a rule, got %+v", got.Items[0])
+	}
+	if p := spinePrompt(got); !strings.Contains(p, "precondition: formato numerico de 10 posiciones") {
+		t.Fatalf("the rule should reach the drafting prompt, got %q", p)
+	}
+}
+
+func TestPreconditionRulesAreListed(t *testing.T) {
+	s := Spine{Items: []SpineItem{{Kind: "precondition", Name: "formato numerico de 10 posiciones", Status: "matched"}, {Kind: "field", Name: "x", Status: "matched"}}}
+	if got := spinePreconditions(s); len(got) != 1 || got[0] != "formato numerico de 10 posiciones" {
+		t.Fatalf("precondition rules: got %v", got)
+	}
+}
+
+func TestRecordingBecomesAResultChoice(t *testing.T) {
+	dir := t.TempDir()
+	c := Config{Out: dir}
+	writeJSON(c.spinePath("/cobro"), Spine{Page: "/cobro", Items: []SpineItem{{ID: "S1", Kind: "button", Name: "Procesar", Status: "matched"}}})
+	rec := filepath.Join(dir, "rec.json")
+	os.WriteFile(rec, []byte(`{"page":"/cobro","events":[{"t":3.2,"fields_changed":["button: Procesar: enabled -> disabled"],"tables_added":["Orden 9800074297 Procesada"]}]}`), 0o644)
+	s, err := c.RecordSpine("/cobro", rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := s.Items[1]
+	if q.Kind != "state" || q.Status != "question" || len(openQuestions(s)) != 1 || q.Options[len(q.Options)-1] != notNeeded {
+		t.Fatalf("the recording should ask one question with its changes, got %+v", q)
+	}
+	got, err := c.AnswerSpine("/cobro", q.ID, "Orden 9800074297 Procesada")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Items[1].Kind != "result" || got.Items[1].Status != "matched" || len(openQuestions(got)) != 0 {
+		t.Fatalf("picking the table should make it the page's result, got %+v", got.Items[1])
+	}
+	if _, err := c.RecordSpine("/cobro", rec); err == nil {
+		t.Fatal("the same recording should not be added twice")
+	}
+}
+
+func TestRecordChoicesCarryTheirHeadingAndCatchTransientText(t *testing.T) {
+	rec := recordingFile{Events: []recEvent{{
+		Regions:   []recRegion{{Box: []int{0, 80, 120, 40}, Text: "Orden no válida", Anchor: "Un vistazo a tus ordenes"}},
+		Mutations: []recMutation{{Kind: "text", Text: "Procesando 300 ms", Anchor: "Un vistazo a tus ordenes"}},
+	}}}
+	got := recordChoices(rec)
+	if len(got) != 2 || got[0] != "Un vistazo a tus ordenes › Orden no válida" || got[1] != "Un vistazo a tus ordenes › Procesando 300 ms" {
+		t.Fatalf("choices: %q", got)
+	}
+}
+
+func TestRecordChoicesSkipPageBlocksAndStyles(t *testing.T) {
+	long := "Home Cobro Ordenes Tarjetas Mensajes Simuladores Información Herramientas Soporte Manual de Uso para Cobro de Ordenes Para el uso de la herramienta sigue los pasos"
+	rec := recordingFile{Events: []recEvent{{
+		Mutations: []recMutation{{Kind: "added", Text: long}, {Kind: "added", Text: "[data-radix-select-viewport]{scrollbar-width:none}"}, {Kind: "added", Text: "Procesando órdenes..."}},
+	}}}
+	got := recordChoices(rec)
+	if len(got) != 1 || got[0] != "Procesando órdenes..." {
+		t.Fatalf("only the short state text should be a choice, got %q", got)
+	}
+}
+
+func TestRecordChoicesPutTheOutcomeFirst(t *testing.T) {
+	rec := recordingFile{
+		Start:  recSnap{Lines: []string{"Un vistazo a tus ordenes", "No hay resultados disponibles"}},
+		End:    recSnap{Lines: []string{"Un vistazo a tus ordenes", "1\t9800074297\tLIVR\tOrden no válida: tiene un SKU cancelado (CAN)"}},
+		Events: []recEvent{{Mutations: []recMutation{{Kind: "text", Text: "Procesando órdenes..."}}}},
+	}
+	got := recordChoices(rec)
+	if len(got) < 2 || got[0] != "1 · 9800074297 · LIVR · Orden no válida: tiene un SKU cancelado (CAN)" {
+		t.Fatalf("the outcome should be the first choice, got %q", got)
 	}
 }

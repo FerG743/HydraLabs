@@ -91,6 +91,10 @@ func spinePrompt(s Spine) string {
 		if it.Status == "question" || it.Status == "dropped" {
 			continue
 		}
+		if it.Kind == "precondition" {
+			fmt.Fprintf(&b, "  precondition: %s\n", it.Name)
+			continue
+		}
 		if it.Kind == "option" {
 			fmt.Fprintf(&b, "  option %q of the dropdown %q\n", it.Name, it.Of)
 		} else {
@@ -179,6 +183,9 @@ func (c Config) AnswerSpine(page, id, answer string) (Spine, error) {
 		if answer == "" {
 			return s, fmt.Errorf("give an answer for %s", id)
 		}
+		if !containsString(it.Options, answer) {
+			return s, fmt.Errorf("%s: %q is not one of the choices (%s)", id, answer, strings.Join(it.Options, " | "))
+		}
 		it.Answer = answer
 		if it.Said == "" {
 			it.Said = it.Name // the name the description gave, kept so a re-description still finds this answer
@@ -189,12 +196,17 @@ func (c Config) AnswerSpine(page, id, answer string) (Spine, error) {
 		switch answer {
 		case notOnPage, notNeeded:
 			it.Status = "dropped"
+		case keepAsIs:
+			it.Status = "kept"
+		case "add as precondition":
+			it.Kind, it.Status = "precondition", "matched" // a rule the cases start from; the crawl does not check it
 		case "add as field", "add as button", "add as result":
 			it.Kind = strings.TrimPrefix(answer, "add as ")
 			*it = withAnswer(c.checkNow(*it, s.Page), answer)
-		case keepAsIs:
-			it.Status = "kept"
 		default:
+			if it.Kind == "state" { // a recorded change a person picked is the page's result
+				it.Kind = "result"
+			}
 			it.Name = answer
 			it.Status = "matched"
 		}
@@ -230,7 +242,7 @@ func checkItem(it SpineItem, els []CrawlElement) SpineItem {
 func askAbout(it SpineItem, text string, candidates []string) SpineItem {
 	it.Status = "question"
 	it.Question = text + ". Which one is it?"
-	it.Options = append(closest(candidates, it.Name, 4), notOnPage, keepAsIs)
+	it.Options = append(closest(candidates, it.Name, 12), notOnPage, keepAsIs)
 	return it
 }
 
@@ -480,7 +492,7 @@ func uncoveredPhrases(description string, items []SpineItem) []string {
 func phraseQuestion(phrase string) SpineItem {
 	return SpineItem{Kind: "phrase", Name: phrase, Said: phrase, Status: "question",
 		Question: fmt.Sprintf("the description says %q, and no item of the page covers it. Which is it?", phrase),
-		Options:  []string{"add as field", "add as button", "add as result", notNeeded}}
+		Options:  []string{"add as field", "add as button", "add as result", "add as precondition", notNeeded}}
 }
 
 func samePhrase(items []SpineItem, phrase string) (SpineItem, bool) {
@@ -510,4 +522,31 @@ func (c Config) checkNow(it SpineItem, page string) SpineItem {
 func withAnswer(it SpineItem, answer string) SpineItem {
 	it.Answer = answer
 	return it
+}
+
+func containsString(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// spinePreconditions: the rules a person marked as starting conditions, added to every case of the page.
+func spinePreconditions(s Spine) []string {
+	var out []string
+	for _, it := range s.Items {
+		if it.Kind == "precondition" && it.Status == "matched" {
+			out = append(out, it.Name)
+		}
+	}
+	return out
+}
+
+func spinePreconditionsIfAny(s Spine, err error, start string) []string {
+	if err != nil || start == "" {
+		return nil
+	}
+	return spinePreconditions(s)
 }

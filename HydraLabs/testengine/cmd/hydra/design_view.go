@@ -299,7 +299,9 @@ function renderInputs(){
   }
   const nIncomplete=mine.filter(i=>i.incomplete).length;
   const loose=qsNow.filter(q=>!mine.some(i=>sameName(i.name,q.name)));
-  const top=loose.length?'<div class=card><b>Questions for this page</b> <small>the description names these; the crawl does not have them</small>'+loose.map(q=>'<div><small>'+esc(q.kind)+'</small> <div class=bad>? '+esc(q.question)+'</div>'+questionChoice(q)+'</div>').join('')+'</div>':'';
+  const sp=allSpines.find(x=>x.page===page);
+  const said=sp&&sp.description?'<div class=card><small>the description you wrote:</small><div>'+esc(sp.description)+'</div></div>':'';
+  const top=loose.length?said+'<div class=card><b>Questions for this page</b> <small>the description names these; the crawl does not have them</small>'+loose.map(q=>'<div><small>'+esc(q.kind)+'</small> <div class=bad>? '+esc(q.question)+'</div>'+questionChoice(q)+'</div>').join('')+'</div>':'';
   const done=answeredQs(page);
   const answered=done.length?'<details class=card><summary><b>Answered</b> <small>'+done.length+' item(s); reopen one to ask it again with fresh choices</small></summary>'+done.map(q=>'<div><small>'+esc(q.id)+' '+esc(q.kind)+'</small> '+esc(q.said||q.name)+' → <b>'+esc(q.answer)+'</b> <button onclick="reopenQ(\''+esc(q.id)+'\')">Reopen</button></div>').join('')+'</details>':'';
   $('inputsBody').innerHTML=answered+(nIncomplete?'<p class=bad>'+nIncomplete+' input'+(nIncomplete>1?'s':'')+' on this page need a look (marked ⚠)</p>':'<p><small>every input here has what it needs</small></p>')+top+html;
@@ -418,6 +420,7 @@ $('req').addEventListener('input', ()=>{ if(slashAt>=0) showSlash(); });
 $('req').addEventListener('blur', ()=>setTimeout(hideSlash,150));
 function pickPage(){
   renderInputs(); loadInventory();
+  const sp=allSpines.find(x=>x.page===$('pageSel').value); if(sp&&sp.description) $('desc').value=sp.description;
   const path=$('pageSel').value; if(!path)return;
   const req=$('req'); const line='Page: '+path;
   const lines=req.value.split('\n');

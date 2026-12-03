@@ -558,6 +558,11 @@ func (c Config) printSpine(s Spine) {
 
 // recheckOptions: an option waiting on a dropdown that was just named gets checked against that dropdown's options.
 func (c Config) recheckOptions(s *Spine, oldName, newName string) {
+	for i := range s.Items { // an answered option follows its dropdown's new name, or the draft checks miss it
+		if it := &s.Items[i]; it.Kind == "option" && sameName(it.Of, oldName) {
+			it.Of = newName
+		}
+	}
 	cr, err := c.crawlForSpine()
 	if err != nil || cr == nil {
 		return
@@ -568,10 +573,9 @@ func (c Config) recheckOptions(s *Spine, oldName, newName string) {
 	}
 	for i := range s.Items {
 		it := &s.Items[i]
-		if it.Kind != "option" || it.Status != "question" || !sameName(it.Of, oldName) {
+		if it.Kind != "option" || it.Status != "question" || it.Of != newName {
 			continue
 		}
-		it.Of = newName
 		checked := checkItem(SpineItem{ID: it.ID, Kind: it.Kind, Name: it.Name, Of: it.Of}, els)
 		it.Status, it.Name, it.Question, it.Options = checked.Status, checked.Name, checked.Question, checked.Options
 	}

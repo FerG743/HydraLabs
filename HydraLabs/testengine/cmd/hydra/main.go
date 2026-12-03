@@ -311,6 +311,21 @@ func main() {
 			signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 			<-sig
 		}
+	case "record": // a person does one action by hand while this watches what the page shows before and after
+		page := fs.String("page", "", "the page to watch, e.g. /cobro_ordenes")
+		fs.Parse(os.Args[2:])
+		if err = cfg.requireHome(); err != nil {
+			break
+		}
+		if *page == "" {
+			err = fmt.Errorf("hydra record needs --page (e.g. --page /cobro_ordenes)")
+			break
+		}
+		var out string
+		if out, err = cfg.runRecorder(*page); err != nil {
+			break
+		}
+		fmt.Printf("then: hydra design --project %s --page %s --record %s\n", cfg.Project, *page, out)
 	case "design": // stage 0: a requirement in, drafted cases out; Jira only from a reviewed run, after a yes
 		from, story := fs.String("from", "", "requirement as a text file"), fs.String("story", "", "requirement as a Jira story key")
 		max := fs.Int("max", 3, "most cases to draft")
@@ -323,13 +338,23 @@ func main() {
 		page := fs.String("page", "", "the page a spine is for, e.g. /cobro (with --describe or --answer)")
 		describe := fs.String("describe", "", "describe the page in any words (or @file): its items become the spine, checked against the crawl")
 		answer := fs.String("answer", "", "answer one question of the page's spine: ID=choice (e.g. S3=Liverpool)")
+		recordFile := fs.String("record", "", "a recording from hydra record: its changes become choices for the page's result")
 		fs.Parse(os.Args[2:])
 		if err = cfg.requireHome(); err != nil {
 			break
 		}
-		if *describe != "" || *answer != "" {
+		if *describe != "" || *answer != "" || *recordFile != "" {
 			if *page == "" {
 				err = fmt.Errorf("--describe and --answer need --page (e.g. --page /cobro)")
+				break
+			}
+			if *recordFile != "" {
+				s, e := cfg.RecordSpine(*page, expand(*recordFile))
+				if e != nil {
+					err = e
+					break
+				}
+				cfg.printSpine(s)
 				break
 			}
 			if *describe != "" {

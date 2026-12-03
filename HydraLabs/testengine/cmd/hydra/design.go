@@ -379,6 +379,11 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 			drafts[i].Precondition = c.defaultPrecondition()
 		}
 	}
+	for i := range drafts { // the rules a person marked as starting conditions hold for every case of the page
+		for _, rule := range spinePreconditionsIfAny(spine, spineErr, start) {
+			drafts[i].Precondition += " Data rule: " + rule + "."
+		}
+	}
 	stored, _ := c.loadCases() // siblings give the renderer its default values, as in the router
 	tmp, err := os.MkdirTemp("", "hydra-design-")
 	if err != nil {
@@ -437,6 +442,9 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 				if strings.HasPrefix(s.Action, "Navigate to ") && !known[v] {
 					res.Problems = append(res.Problems, fmt.Sprintf("step %s opens %q, which is not a page of the app (crawl)", s.N, m[1]))
 					continue
+				}
+				if envKeys[strings.Trim(m[1], "[]")] && strings.HasPrefix(m[1], "[") {
+					continue // a [NAME] the project .env defines: a variable, not a value the requirement must state
 				}
 				if !strings.Contains(low, v) && !known[v] {
 					res.Problems = append(res.Problems, fmt.Sprintf("step %s uses %q, which is neither in the requirement nor in the app", s.N, m[1]))

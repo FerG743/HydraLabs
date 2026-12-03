@@ -85,14 +85,16 @@ SHADCN = """<div><label>Mensaje</label><button type=button role=combobox><span>S
 <div><label>Destino</label><button type=button role=combobox><span>sim — 172.22.64.229</span></button></div>
 <div><label>Puerto del stub</label><input value=8101></div>
 <div><label for=c>Cuenta</label><input id=c></div>
-<div><label>Ayuda</label><button>Ver ayuda</button></div>"""
+<div><label>Ayuda</label><button>Ver ayuda</button></div>
+<div><label>Tipo_Mensaje <span>(EBCDIC, 2 hex)</span></label><button type=button role=combobox><span>0</span></button></div>"""
 
 
 def test_a_field_is_named_by_the_unattached_label_next_to_it(page):
     from crawl import EXTRACT, best_locator
     page.set_content(SHADCN)
     els = {e["name"]: e for e in page.evaluate(EXTRACT)}
-    for name, role in (("Mensaje", "combobox"), ("Destino", "combobox"), ("Puerto del stub", "textbox")):
+    for name, role in (("Mensaje", "combobox"), ("Destino", "combobox"), ("Puerto del stub", "textbox"),
+                       ("Tipo_Mensaje (EBCDIC, 2 hex)", "combobox")):  # a label split by a <span>; "Mensaje" must not match it
         assert name in els, list(els)  # not "Solicitud de Plan 86...", "sim — ...", "8101": those change with the value
         loc, strategy, stable = best_locator(els[name])
         assert strategy == "label" and stable and page.locator(loc).count() == 1, (name, loc)

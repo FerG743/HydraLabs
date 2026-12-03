@@ -162,6 +162,9 @@ def best_locator(el):
     if el["id"] and not UNSTABLE_ID.search(el["id"]):
         return f'#{el["id"]}', "id", True
     if el.get("byLabel"):  # named by the label next to it, which role selectors cannot see: reach it through that label
+        if '"' not in el["name"]:  # XPath compares the label's whole text: :text-is misses "Formato_Negocio <span>(EBCDIC, 4 hex)</span>"
+            target = f'self::{el["tag"]}' if el["tag"] in ("input", "select", "textarea") else f'@role="{el["role"]}"'
+            return f'xpath=//label[normalize-space(.)="{el["name"]}"]/following-sibling::*[1][{target}]', "label", True
         target = el["tag"] if el["tag"] in ("input", "select", "textarea") else f'[role={el["role"]}]'
         return f'label:text-is("{el["name"].replace(chr(34), chr(92) + chr(34))}") + {target}', "label", True
     if el["role"] and el["name"]:
@@ -251,13 +254,21 @@ def record_options(page, el, ev):
                     page.get_by_role("combobox", name=el["name"], exact=True).first.click(timeout=2000)
                 except Exception:  # a custom dropdown whose accessible name is not its text: match the text it shows
                     page.locator("[role=combobox]", has_text=el["name"]).first.click(timeout=2000)
-            page.wait_for_timeout(250)
-            opts = [t.strip() for t in page.get_by_role("option").all_inner_texts() if t.strip()][:40]
+            opts = []
+            for wait in (250, 1000):  # options fetched when the list opens arrive late
+                page.wait_for_timeout(wait)
+                opts = [t.strip() for t in page.get_by_role("option").all_inner_texts() if t.strip()][:40]
+                if opts:
+                    break
             page.keyboard.press("Escape")
+            if not opts:
+                el["options_note"] = "opened, but it showed no options (they may depend on another field)"
+                ev.emit("note", url=page.url, text=f"{el['name']}: opened, but no options showed")
             return opts
         except Exception as e:
             err = e
             page.wait_for_timeout(500)
+    el["options_note"] = f"could not open it ({type(err).__name__}): its locator may not reach it"
     ev.emit("note", url=page.url, text=f"could not open {loc}: {type(err).__name__}")  # a failed peek is information, not an error
     return []
 

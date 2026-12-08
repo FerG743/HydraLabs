@@ -285,6 +285,18 @@ def record_options(page, el, ev):
     return []
 
 
+def remeasure(els, fresh, field="rect"):
+    """Each element's box (into field) as the page stands now, matched to a fresh scan by what it is (tag, role, name,
+    id) and, among equals, by order. One the fresh scan no longer has gets an empty box."""
+    key = lambda e: (e.get("tag"), e.get("role"), e.get("name"), e.get("id"))
+    now = {}
+    for f in fresh:
+        now.setdefault(key(f), []).append(f["rect"])
+    for el in els:
+        rects = now.get(key(el))
+        el[field] = rects.pop(0) if rects else {"x": 0, "y": 0, "w": 0, "h": 0}
+
+
 def annotate(els, page=None):
     """Locator, stability and uniqueness for each element of a scan (a locator that matches several is not stable).
     A repeated control (ten "Ver" buttons, seven carousel dots) gets its position among the visible ones: unique, but
@@ -671,6 +683,12 @@ def crawl(a):
         def map_here(settled, after=None, writes=None, observed=None):
             """Every element on screen now -> a page entry of the app map (after: the case step that revealed it)."""
             els = annotate(page.evaluate(EXTRACT), page)
+            # the page as a person lands on it, before the crawl opens tabs and panels (an app may remember the last one):
+            # the board boxes the element a draft step names on it, so picture and boxes are taken at the same moment
+            clean = f"{len(pages):02d}-clean.png"
+            page.evaluate("() => window.scrollTo(0, 0)")
+            page.screenshot(path=os.path.join(shots, clean), full_page=True)
+            remeasure(els, page.evaluate(EXTRACT), "at")
             sweep, revealed = None, {}
             if a.safe_clicks:
                 # tabs (e.g. Adquiriente / Emisor) reveal their own dropdowns: select each one (a view switch, not a write),
@@ -735,9 +753,10 @@ def crawl(a):
                         el["pic"] = name
                     except Exception:  # shortcut: an element Playwright cannot clip keeps its text row only, no picture
                         pass
-            for el in els:
-                el.pop("rect", None)  # positions are for the picture only; the map stays compact
-            pages.append({"url": page.url, "title": page.title(), "hash": sig, "shot": shot, "settled": settled, "elements": els,
+            for el in els:  # where it is on the clean picture; one revealed later, or with no size, has no box there
+                r = el.pop("at", None) or {}
+                el["rect"] = {k: round(r[k]) for k in "xywh"} if r.get("w") and r.get("h") else None
+            pages.append({"url": page.url, "title": page.title(), "hash": sig, "shot": shot, "clean": clean, "settled": settled, "elements": els,
                           "headings": [h.strip() for h in page.locator("h1,h2,h3").all_inner_texts() if h.strip()][:10],
                           **({"after": after} if after else {}), **({"writes": writes} if writes else {}), **({"observed": observed} if observed else {}),
                           **({"sweep": sweep} if sweep else {})})

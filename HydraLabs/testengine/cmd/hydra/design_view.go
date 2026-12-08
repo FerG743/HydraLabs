@@ -201,6 +201,25 @@ func (c Config) designView() http.Handler {
 		}
 		json.NewEncoder(w).Encode(map[string]any{"pages": crawlPaths(cr), "inputs": inputsOfHand(cr, readEnvKeys(filepath.Join(c.Home, ".env")), loadHandOptions(c.handOptionsPath())), "sweeps": sweepsFromFile(c.crawlPath()), "locators": pageLocators(cr), "spines": c.loadSpines()})
 	})
+	// the pictures /api/where names
+	mux.Handle("/shots/", http.StripPrefix("/shots/", http.FileServer(http.Dir(filepath.Join(c.Out, "crawl", "shots")))))
+	mux.HandleFunc("/api/where", func(w http.ResponseWriter, r *http.Request) { // the element a draft step names, on the page picture
+		w.Header().Set("Content-Type", "application/json")
+		cr, err := c.loadCrawl()
+		name := stepTarget(r.URL.Query().Get("step"))
+		if err != nil || cr == nil || name == "" {
+			w.WriteHeader(404)
+			json.NewEncoder(w).Encode(map[string]string{"error": "no element named in this step"})
+			return
+		}
+		at, ok := whereIs(cr, c.cleanShots(), r.URL.Query().Get("page"), name)
+		if !ok {
+			w.WriteHeader(404)
+			json.NewEncoder(w).Encode(map[string]string{"error": "the crawl has no " + name + " on this page"})
+			return
+		}
+		json.NewEncoder(w).Encode(at)
+	})
 	mux.HandleFunc("/api/options", func(w http.ResponseWriter, r *http.Request) { // a person's options for a dropdown the crawl could not open
 		w.Header().Set("Content-Type", "application/json")
 		reply := func(code int, v any) { w.WriteHeader(code); json.NewEncoder(w).Encode(v) }
@@ -229,16 +248,27 @@ func (c Config) designView() http.Handler {
 			reply(405, map[string]string{"error": "POST JSON only"})
 			return
 		}
-		var in struct{ Name, Value string }
+		var in struct {
+			Name, Value string
+			Change      bool // the person chose to replace a value already set (the board asks them first)
+		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
 			reply(400, map[string]string{"error": err.Error()})
 			return
 		}
-		if err := c.saveEnvValue(in.Name, in.Value); err != nil {
+		save := c.saveEnvValue
+		if in.Change {
+			save = c.changeEnvValue
+		}
+		if err := save(in.Name, in.Value); err != nil {
 			reply(409, map[string]string{"error": err.Error()})
 			return
 		}
 		reply(200, map[string]string{"saved": in.Name})
+	})
+	mux.HandleFunc("/api/envvalues", func(w http.ResponseWriter, r *http.Request) { // the values of the [NAME]s a draft uses
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(c.envValues(strings.Split(r.URL.Query().Get("names"), ",")))
 	})
 	mux.HandleFunc("/api/describe", func(w http.ResponseWriter, r *http.Request) { // the page's description becomes its spine
 		w.Header().Set("Content-Type", "application/json")
@@ -352,6 +382,9 @@ textarea{width:100%;min-height:110px;box-sizing:border-box;font:14px system-ui;p
 button{font:14px system-ui;padding:7px 14px;border-radius:6px;border:1px solid #888;background:#fff;cursor:pointer}
 button.go{background:#2857d6;border-color:#2857d6;color:#fff}button:disabled{opacity:.45;cursor:not-allowed}
 .card{border:1px solid #ccc;border-radius:8px;padding:10px 12px;margin:10px 0}
+.where .shot{max-height:360px;overflow:auto;border:1px solid #ccc;border-radius:6px;margin-top:4px}.where .shot>div{position:relative}.where .shot img{width:100%;display:block}
+.where .hl{position:absolute;border:3px solid #e33;background:#e3333322;border-radius:4px;box-shadow:0 0 0 4000px #0004;pointer-events:none}.where .pic{max-width:100%;border:3px solid #e33;border-radius:4px;margin-top:4px}
+.card li{cursor:pointer}.datarow input{width:auto!important;min-width:240px}
 .card input{width:100%;box-sizing:border-box;font:14px system-ui;padding:4px 8px;margin:2px 0}.card textarea{min-height:0}#msg{font-weight:600}
 .ok{color:#17773b;font-weight:600}.bad{color:#b42318;font-weight:600}
 small{color:#666}ol,ul{margin:4px 0 4px 20px;padding:0}
@@ -363,10 +396,10 @@ small{color:#666}ol,ul{margin:4px 0 4px 20px;padding:0}
 <p><button class=go id=draft onclick=draft()>Draft cases</button> <button id=recheck onclick=recheck() disabled>Recheck edits</button> <button id=save onclick=save(null) disabled>Save passing drafts to cases/</button></p>
 <p><small>Earlier drafts</small> <select id=runSel onchange=openRun()></select></p>
 <div id=msg></div><div id=out></div>
-<div class=card><b>Page</b> <small>the pages the crawl knows: picking one sets the requirement's Page line. In the requirement, type / to insert a name this page shows</small><div><select id=pageSel onchange=pickPage()></select></div></div>
+<div class=card><b>Page</b> <small>the pages the crawl knows: picking one sets the requirement's Page line; General drafts across the pages the requirement names (on Generacion_Ordenes_BT create an order, then charge it on cobro_ordenes). In the requirement, type / to insert a name the picked page shows</small><div><select id=pageSel onchange=pickPage()></select></div></div>
 <div class=card><b>Describe this page</b> <small>what the page does, in any words. The fields, buttons and dropdown options it names are checked against the crawl; what the crawl does not have becomes a question beside its input</small><textarea id=desc placeholder="e.g. This page charges big-ticket orders: a 10-digit order number, a store dropdown with Suburbia or Liverpool, and it shows the results at the end"></textarea><div><button onclick=describe()>Save description</button></div></div>
 <div class=card><b>What the page has</b> <small>tick what this page uses; ticked items join the spine as matched, and anything the crawl lacks becomes a question</small><div id=inv>Choose a page to see its inventory.</div><div><button onclick=addPicked()>Add ticked</button></div></div>
-<div class=card><div id=msgBox></div><b>Inputs</b> <small>what the app shows: pick a value, or type one, then save it to .env (a name already in .env is never overwritten)</small><div id=inputsBody></div></div>
+<div class=card><b>Data</b> <small>the values cases type and the locators tests use are set up per page in the <b>Set up data</b> tab</small><div id=dataNote></div><div id=inputsBody></div></div>
 <script>
 const $=id=>document.getElementById(id);
 let allInputs=[], allSweeps=[], allLocators={}, allSpines=[], qsNow=[], slashAt=-1, slashItems=[];
@@ -376,64 +409,52 @@ async function loadInputs(){
     if(!r.ok){$('msg').textContent=j.error;return}
     allInputs=j.inputs; allSweeps=j.sweeps||[]; allLocators=j.locators||{}; allSpines=j.spines||[];
     const keep=$('pageSel').value; // a refresh after a save keeps the page that was picked
-    $('pageSel').innerHTML='<option value="">(choose a page)</option>'+j.pages.map(p=>'<option>'+esc(p)+'</option>').join('');
+    $('pageSel').innerHTML='<option value="">General: no one page (name the pages in the requirement)</option>'+j.pages.map(p=>'<option>'+esc(p)+'</option>').join('');
     $('pageSel').value=keep;
     renderInputs();
   }catch(e){$('msg').textContent='could not load the pages and inputs: '+e.message}
 }
-// the inputs of the page picked above: only that page's fields, grouped by tab; its values-only entries folded below
+// the pages a requirement is about: the page picked above, else the pages it names, in the order it names them
+// ("Generacion_Ordenes_BT" or "generacion ordenes bt")
+function namedPages(){
+  if($('pageSel').value)return [$('pageSel').value];
+  const req=$('req').value.toLowerCase(), at=[];
+  [...$('pageSel').options].map(o=>o.value).filter(p=>p&&p!=='/').forEach(p=>{
+    const w=p.slice(1).toLowerCase(), i=Math.max(req.indexOf(w),req.indexOf(w.replace(/_/g,' ')));
+    if(i>=0)at.push([i,p]);
+  });
+  return at.sort((a,b)=>a[0]-b[0]).map(x=>x[1]);
+}
+// what those pages still lack before a case can type into them: fields with no value in .env (from the Data tab)
+let dataPages=[], noteShown='';
+async function loadData(){ try{const r=await fetch('../data/api/data'); if(r.ok)dataPages=await r.json()}catch(e){} noteShown=''; dataNote() }
+function dataNote(){
+  const pages=namedPages(), key=pages.join('|'); if(key===noteShown)return; noteShown=key;
+  if(!pages.length){$('dataNote').innerHTML='<p><small>Name the pages in the requirement (or choose one above) to see whether their data is set up.</small></p>';return}
+  $('dataNote').innerHTML=pages.map(p=>{const d=dataPages.find(x=>x.page===p); if(!d||!d.inputs)return '';
+    const open='<button onclick="openPageData(\''+esc(p)+'\')">Set up '+esc(p)+'</button>';
+    return d.ready===d.inputs?'<div><small class=ok>'+esc(p)+': every field has data</small> '+open+'</div>':
+      '<div class=bad><small>'+esc(p)+': '+(d.inputs-d.ready)+' of '+d.inputs+' fields have no data yet. Set them up first, or a case can only type what the requirement says.</small> '+open+'</div>'}).join('');
+}
+function openPageData(p){ if(parent&&parent.openPageData)parent.openPageData(p); else open('../data/#'+encodeURIComponent(p)) }
+$('req').addEventListener('input',dataNote);
+window.addEventListener('focus',loadData); // back from the Data tab: what was set there shows here
+// the picked page's open questions (from its description) and the answered ones
 function renderInputs(){
+  dataNote();
   const page=$('pageSel').value;
-  if(!page){$('inputsBody').innerHTML='<p><small>Choose a page above to see its inputs.</small></p>';$('msgBox').innerHTML='';return}
-  let mine=allInputs.filter(i=>i.page===page);
+  if(!page){$('inputsBody').innerHTML='';qsNow=[];return}
   qsNow=openQs(page);
-  const sw=allSweeps.find(v=>v.page===page);
-  const prevMsg=$('msgSel')?$('msgSel').value:'';
-  $('msgBox').innerHTML=sw?'<b>'+esc(sw.control)+'</b> <small>pick a message to see only the fields it shows</small><div><select id=msgSel onchange=renderInputs()><option value="">(all fields)</option>'+sw.messages.map(m=>'<option value="'+esc(m.name)+'">'+esc(m.name)+'</option>').join('')+'</select></div>':'';
-  if(sw&&$('msgSel'))$('msgSel').value=prevMsg;
-  const msg=sw?prevMsg:'';
-  if(sw&&msg) mine=mine.filter(i=>(!i.shownWhen||i.shownWhen.includes(msg))&&!(i.hiddenWhen||[]).includes(msg));
-  if(!mine.length){$('inputsBody').innerHTML='<p><small>No inputs on '+esc(page)+(msg?' for this message':'')+'.</small></p>';return}
-  const groups={}, values={};
-  let k=0;
-  mine.forEach(i=>{
-    const key=i.group||'the page';
-    const target=i.labelled?groups:values;
-    (target[key]=target[key]||[]).push(inputRow(i,k++));
-  });
-  let html='';
-  Object.keys(groups).sort().forEach(g=>{
-    html+='<details open><summary><b>'+esc(g)+'</b> ('+groups[g].length+')</summary>'+groups[g].join('')+'</details>';
-  });
-  const nValues=Object.values(values).reduce((a,b)=>a+b.length,0);
-  if(nValues){
-    html+='<details><summary><b>values only, not fields</b> ('+nValues+') · the crawl took these for names; name them in the requirement if you need them</summary>';
-    Object.keys(values).sort().forEach(g=>{ html+='<div><small>'+esc(g)+'</small></div>'+values[g].join(''); });
-    html+='</details>';
-  }
-  const nIncomplete=mine.filter(i=>i.incomplete).length;
+  const mine=allInputs.filter(i=>i.page===page);
   const loose=qsNow.filter(q=>!mine.some(i=>sameName(i.name,q.name)));
+  const asked=qsNow.filter(q=>mine.some(i=>sameName(i.name,q.name)));
   const sp=allSpines.find(x=>x.page===page);
   const said=sp&&sp.description?'<div class=card><small>the description you wrote:</small><div>'+esc(sp.description)+'</div></div>':'';
-  const top=loose.length?said+'<div class=card><b>Questions for this page</b> <small>the description names these; the crawl does not have them</small>'+loose.map(q=>'<div><small>'+esc(q.kind)+'</small> <div class=bad>? '+esc(q.question)+'</div>'+questionChoice(q)+'</div>').join('')+'</div>':'';
+  const all=loose.concat(asked);
+  const top=all.length?said+'<div class=card><b>Questions for this page</b> <small>the description names these</small>'+all.map(q=>'<div><small>'+esc(q.kind)+'</small> <div class=bad>? '+esc(q.question)+'</div>'+questionChoice(q)+'</div>').join('')+'</div>':'';
   const done=answeredQs(page);
   const answered=done.length?'<details class=card><summary><b>Answered</b> <small>'+done.length+' item(s); reopen one to ask it again with fresh choices</small></summary>'+done.map(q=>'<div><small>'+esc(q.id)+' '+esc(q.kind)+'</small> '+esc(q.said||q.name)+' → <b>'+esc(q.answer)+'</b> <button onclick="reopenQ(\''+esc(q.id)+'\')">Reopen</button></div>').join('')+'</details>':'';
-  $('inputsBody').innerHTML=answered+(nIncomplete?'<p class=bad>'+nIncomplete+' input'+(nIncomplete>1?'s':'')+' on this page need a look (marked ⚠)</p>':'<p><small>every input here has what it needs</small></p>')+top+html;
-}
-function optionsEditor(i,k){
-  if(i.field!=='combobox')return '';
-  const opts=(i.options||[]).join('\n');
-  return '<details><summary><small>options'+(i.handEntered?' (typed by hand)':'')+'</small></summary>'
-    +'<textarea id="o'+k+'" rows="4" placeholder="one option per line">'+esc(opts)+'</textarea>'
-    +'<div><button onclick="saveOptions('+k+',\''+esc(i.name).replace(/\\/g,'\\\\')+'\')">Save options</button></div></details>';
-}
-async function saveOptions(k,name){
-  const lines=$('o'+k).value.split('\n');
-  try{
-    const r=await post('api/options',{name:name,options:lines});
-    $('msg').textContent='saved the options of '+name;
-    loadInputs();
-  }catch(e){$('msg').textContent=e.message}
+  $('inputsBody').innerHTML=answered+top;
 }
 const norm=s=>String(s).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
 function sameName(a,b){a=norm(a);b=norm(b);return a===b||(a.length>=4&&b.length>=4&&(a.includes(b)||b.includes(a)))}
@@ -482,29 +503,6 @@ async function describe(){
     loadInputs(); loadInventory();
   }catch(e){$('msg').textContent=e.message}
 }
-function inputRow(i,k){
-  const opts=(i.options&&i.options.length)?i.options:(i.suggestion?[i.suggestion]:[]);
-  const flag=i.incomplete?'<div class=bad>⚠ incomplete: '+esc(i.incomplete)+'</div>':'';
-  const q=qsNow.find(x=>sameName(x.name,i.name));
-  const ask=q?'<div class=bad>? '+esc(q.question)+'</div>'+questionChoice(q):'';
-  return '<div class=card>'+flag+'<b>'+esc(i.name)+'</b> <small>'+esc(i.field)+'</small>'+(i.inEnv?' <small>· already in .env</small>':'')+'<div>'
-    +'name in .env: <input id="n'+k+'" value="'+esc(i.envName)+'"'+(i.inEnv?' disabled':'')+'> '
-    +'<select id="v'+k+'"><option value="">(choose)</option>'+opts.map(o=>'<option>'+esc(o)+'</option>').join('')+'</select> '
-    +'<input id="t'+k+'" placeholder="or type a value"> '
-    +'<button onclick="saveVal('+k+')"'+(i.inEnv?' disabled':'')+'>Save to .env</button></div>'+ask+optionsEditor(i,k)+'</div>';
-}
-async function saveVal(k){
-  const name=$('n'+k).value.trim();
-  const value=$('t'+k).value.trim()||$('v'+k).value;
-  if(!name){$('msg').textContent='give the .env name first';return}
-  if(!value){$('msg').textContent='choose or type a value first';return}
-  if(!confirm('Save '+name+' = '+value+' to the project .env?'))return;
-  try{
-    const r=await post('api/env',{name:name,value:value});
-    $('msg').textContent='saved '+r.saved+' in .env';
-    loadInputs();
-  }catch(e){$('msg').textContent=e.message}
-}
 // typing "/" at the start of a word opens the names this page shows; what follows filters them, Enter or a click inserts one in quotes
 function hideSlash(){ slashAt=-1; $('slash').style.display='none'; }
 function showSlash(){
@@ -535,13 +533,13 @@ $('req').addEventListener('blur', ()=>setTimeout(hideSlash,150));
 function pickPage(){
   renderInputs(); loadInventory();
   const sp=allSpines.find(x=>x.page===$('pageSel').value); if(sp&&sp.description) $('desc').value=sp.description;
-  const path=$('pageSel').value; if(!path)return;
-  const req=$('req'); const line='Page: '+path;
-  const lines=req.value.split('\n');
-  if(lines.length&&/^Page:/i.test(lines[0].trim())) lines[0]=line; else lines.unshift(line);
+  const path=$('pageSel').value, req=$('req'), lines=req.value.split('\n'), had=lines.length&&/^Page:/i.test(lines[0].trim());
+  if(!path){if(had)lines.shift();req.value=lines.join('\n');return} // general: the pages the requirement names, in its order
+  const line='Page: '+path;
+  if(had) lines[0]=line; else lines.unshift(line);
   req.value=lines.join('\n');
 }
-loadInputs(); loadRuns();
+loadInputs(); loadRuns(); loadData();
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let run='';
 async function post(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw new Error(j.error||'failed');return j}
@@ -572,6 +570,49 @@ async function openRun(){
   if(d.requirement)$('req').value=d.requirement;
   showRun(d,name+' · '+(d.requirement?'':'drafted before edits were kept: it can be read, not rechecked · '));
 }
+// where a step's element is: the crawl's picture of its page with the element boxed (the step's page is the last
+// Navigate above it, else the page picked above)
+function whereTa(ta){const all=ta.value.split('\n');whereFor(all,ta.value.slice(0,ta.selectionStart).split('\n').length-1,ta.closest('.card').querySelector('.where'))}
+function whereLi(li,k){const card=li.closest('.card');whereFor([...card.querySelectorAll('ol li')].map(l=>l.textContent),k,card.querySelector('.where'))}
+async function whereFor(steps,i,box){
+  let page=$('pageSel').value;
+  for(let k=i;k>=0;k--){const m=/^Navigate to \x60([^\x60]+)\x60/.exec(steps[k]||'');if(m){page=m[1];break}}
+  const st=(steps[i]||'').trim(), key=page+'|'+st;
+  if(box.dataset.k===key)return; box.dataset.k=key;
+  if(!st||/^Navigate /.test(st)){box.innerHTML='';return}
+  const r=await fetch('api/where?page='+encodeURIComponent(page)+'&step='+encodeURIComponent(st)); const w=await r.json();
+  if(box.dataset.k!==key)return; // the cursor moved on while this was asked
+  if(!r.ok){box.innerHTML='<small>'+esc(w.error)+'</small>';return}
+  if(!w.rect){box.innerHTML='<small>'+esc(w.name)+(w.under?' shows only after '+esc(w.under):'')+'</small>'+(w.pic?'<div><img class=pic src="shots/'+encodeURIComponent(w.pic)+'" alt="'+esc(w.name)+'"></div>':'');return}
+  box.innerHTML='<small>'+esc(w.name)+' on '+esc(page)+'</small><div class=shot><div><img alt="'+esc(page)+'"><span class=hl></span></div></div>';
+  const im=box.querySelector('img'), hl=box.querySelector('.hl'), wrap=box.querySelector('.shot');
+  im.onload=()=>{const W=im.naturalWidth,H=im.naturalHeight,x=w.rect.X,y=w.rect.Y;
+    Object.assign(hl.style,{left:x/W*100+'%',top:y/H*100+'%',width:w.rect.W/W*100+'%',height:w.rect.H/H*100+'%'});
+    wrap.scrollTop=Math.max(0,y/H*im.clientHeight-wrap.clientHeight/2)};
+  im.src='shots/'+encodeURIComponent(w.shot);
+}
+// the [NAME]s a draft types or expects, with their .env values to set or change (a name a Remember step fills is
+// read from the page during the run, not from .env)
+async function dataFor(el){
+  const card=el.closest('.card'), box=card.querySelector('.data');
+  const text=[...card.querySelectorAll('textarea')].map(t=>t.value).join('\n');
+  const kept=new Set([...text.matchAll(/^Remember ".+?" as \[([A-Z][A-Z0-9_]*)\]/gm)].map(m=>m[1]));
+  const names=[...new Set([...text.matchAll(/\[([A-Z][A-Z0-9_]*)\]/g)].map(m=>m[1]))].filter(n=>!kept.has(n));
+  if(!names.length){box.innerHTML='';return}
+  if(box.dataset.k===names.join(','))return; box.dataset.k=names.join(',');
+  const vals=await (await fetch('api/envvalues?names='+encodeURIComponent(names.join(',')))).json();
+  box.innerHTML='<div><small>Data this case uses (from .env)</small></div>'+names.map(n=>{const v=vals[n]||{};
+    return '<div class=datarow><b>'+esc(n)+'</b> <input data-name="'+esc(n)+'" data-set="'+(v.set?1:'')+'" data-old="'+esc(v.value||'')+'" value="'+esc(v.value||'')+'" placeholder="'+(v.secret?'set (hidden): type to replace':'not in .env yet: type a value')+'"> <button onclick="saveData(this)">'+(v.set?'Change':'Save to .env')+'</button></div>'}).join('')+
+    (kept.size?'<div><small>read from the page during the run: '+[...kept].map(esc).join(', ')+'</small></div>':'');
+}
+async function saveData(b){
+  const i=b.previousElementSibling, name=i.dataset.name, value=i.value.trim(), set=!!i.dataset.set;
+  if(!value){$('msg').textContent='type a value for '+name+' first';return}
+  if(set&&value===i.dataset.old){$('msg').textContent=name+' already is '+value;return}
+  if(!confirm(set?'Change '+name+(i.dataset.old?' from '+i.dataset.old:'')+' to '+value+' in the project .env?':'Save '+name+' = '+value+' to the project .env?'))return;
+  try{await post('api/env',{name:name,value:value,change:set}); $('msg').textContent=(set?'changed ':'saved ')+name+' in .env';
+    i.dataset.set=1; i.dataset.old=value; b.textContent='Change'}catch(e){$('msg').textContent=e.message}
+}
 // each draft is editable until it is saved: one step or expected result per line, then Recheck (no model call)
 function showRun(d,prefix){
   const ds=d.drafts||[];
@@ -582,15 +623,16 @@ function showRun(d,prefix){
     const conf=r.case?'':(r.ok||r.stepsOk)?'<div><label><input type=checkbox class=conf data-id="'+esc(r.id)+'"'+(r.ok?'':' checked disabled')+'> <small>Take the expected results from the first run</small></label></div>':'';
     const pick=r.case&&r.confirm?' <button onclick="pickFor(\''+esc(r.case)+'\')">Pick expected results</button><div id="pick-'+esc(r.case)+'"></div>':'';
     const probs=r.problems&&r.problems.length?'<div class=bad><small>'+r.problems.map(esc).join('<br>')+'</small></div>':'';
-    if(r.case)return '<div class=card>'+head+' '+esc(r.draft.name)+pick+'<ol>'+(r.draft.steps||[]).map(s=>'<li>'+esc(s)+'</li>').join('')+'</ol><ul>'+(r.draft.expected||[]).map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul></div>';
+    if(r.case)return '<div class=card>'+head+' '+esc(r.draft.name)+pick+'<ol>'+(r.draft.steps||[]).map((s,k)=>'<li onclick="whereLi(this,'+k+')">'+esc(s)+'</li>').join('')+'</ol><div class=where></div><ul>'+(r.draft.expected||[]).map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul></div>';
     return '<div class=card data-i='+i+'>'+head+one+probs+conf+
       '<div><small>Name</small><input data-f=name value="'+esc(r.draft.name)+'" oninput=edited()></div>'+
       '<div><small>Precondition</small><input data-f=precondition value="'+esc(r.draft.precondition||'')+'" oninput=edited()></div>'+
-      '<div><small>Steps, one per line</small><textarea data-f=steps rows='+((r.draft.steps||[]).length+1)+' oninput=edited()>'+esc((r.draft.steps||[]).join('\n'))+'</textarea></div>'+
-      '<div><small>Expected results, one per line</small><textarea data-f=expected rows='+((r.draft.expected||[]).length+1)+' oninput=edited()>'+esc((r.draft.expected||[]).join('\n'))+'</textarea></div></div>';
+      '<div><small>Steps, one per line</small><textarea data-f=steps rows='+((r.draft.steps||[]).length+1)+' oninput=edited() onclick=whereTa(this) onkeyup=whereTa(this) onblur=dataFor(this)>'+esc((r.draft.steps||[]).join('\n'))+'</textarea><div class=where></div></div>'+
+      '<div><small>Expected results, one per line</small><textarea data-f=expected rows='+((r.draft.expected||[]).length+1)+' oninput=edited() onblur=dataFor(this)>'+esc((r.draft.expected||[]).join('\n'))+'</textarea></div><div class=data></div></div>';
   }).join('');
   drafts=ds;
-  $('out').innerHTML=(list||'<p>No cases came back.</p>')+needsHTML(needs); // the drafts first: the needs list can run long
+  $('out').innerHTML=(list||'<p>No cases came back.</p>')+needsHTML(needs);
+  document.querySelectorAll('#out .card .data').forEach(dataFor); // the drafts first: the needs list can run long
   $('msg').textContent=prefix+ds.filter(r=>r.ok).length+' of '+ds.length+' pass.'+(ds.some(r=>!r.ok&&!r.case)?' Edit a rejected draft and press Recheck.':'');
   $('save').disabled=!ds.some(r=>(r.ok||r.stepsOk)&&!r.case); $('recheck').disabled=true;
 }

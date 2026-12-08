@@ -163,3 +163,27 @@ func TestInputsCarryWhichMessagesShowThem(t *testing.T) {
 		t.Fatalf("inputs: %+v", got)
 	}
 }
+
+// Changing a value the person chose to replace: in place, other lines and comments kept; a credential is never shown.
+func TestChangeEnvValueInPlace(t *testing.T) {
+	home := t.TempDir()
+	c := Config{Home: home}
+	os.WriteFile(filepath.Join(home, ".env"), []byte("# order data\nORDER_SKU=111\nQA_PASSWORD=hunter2\nORDER_QTY=1\n"), 0o600)
+	if err := c.changeEnvValue("ORDER_SKU", "222"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.changeEnvValue("ORDER_LADA", "055"); err != nil { // not there yet: added
+		t.Fatal(err)
+	}
+	if err := c.changeEnvValue("ORDER_QTY", "2\nINJECTED=1"); err == nil {
+		t.Fatal("a value with a line break was accepted")
+	}
+	b, _ := os.ReadFile(filepath.Join(home, ".env"))
+	if string(b) != "# order data\nORDER_SKU=222\nQA_PASSWORD=hunter2\nORDER_QTY=1\nORDER_LADA=055\n" {
+		t.Fatalf(".env: %q", b)
+	}
+	v := c.envValues([]string{"ORDER_SKU", "QA_PASSWORD", "NOPE"})
+	if v["ORDER_SKU"].Value != "222" || !v["QA_PASSWORD"].Secret || v["QA_PASSWORD"].Value != "" || v["NOPE"].Set {
+		t.Fatalf("values: %+v", v)
+	}
+}

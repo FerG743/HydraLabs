@@ -72,6 +72,7 @@ type Config struct {
 	Remote        string              `json:"remote"`         // the test repo's remote URL, when it has one
 	JiraProject   string              `json:"jiraProject"`    // the Jira project the cases come from, when it differs from the registry key
 	CaseSource    string              `json:"caseSource"`     // jira (default) | local: cases/<KEY>.md in the app's repo
+	Services      []Service           `json:"services"`       // what the app's pages call (a cashier host...): checked before each run
 }
 
 type Run struct {
@@ -420,7 +421,7 @@ func (c Config) renderOnce(stage, bundle, only string) ([]string, []StepMap, err
 }
 
 type Verdict struct {
-	Status    string // passed | failed | rendered (not verified) | needs-writes (only the read-only guard stopped it)
+	Status    string // passed | failed | rendered (not verified) | needs-writes (only the read-only guard stopped it) | env-down (a service it needs did not answer)
 	Detail    []string
 	Assertion bool // failed on an assertion about the app's behavior: a possible app bug, not a test bug
 }
@@ -429,6 +430,11 @@ type Verdict struct {
 // verify runs the test and tells the live view before and after (with the final screen).
 func (c Config) verify(key string) Verdict {
 	c.live("verify", key, map[string]any{"show": c.Show})
+	if down := c.preflight(key); len(down) > 0 && c.PortalURL != "" { // the app was never tested: not its failure
+		v := Verdict{Status: "env-down", Detail: append(down, "not run: the environment is down, not the app")}
+		c.live("verified", key, map[string]any{"status": v.Status, "detail": v.Detail})
+		return v
+	}
 	v := c.verifyRun(key)
 	if v.Status == "passed" { // a to-confirm case's run: what its last step triggered becomes its expected results
 		if note, err := c.autoConfirm(key); err != nil {

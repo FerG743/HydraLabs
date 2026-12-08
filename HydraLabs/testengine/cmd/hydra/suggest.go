@@ -121,8 +121,18 @@ func crawlPaths(cr *Crawl) []string {
 	return out
 }
 
-// loadCrawl reads the project's crawl map (nil when there is none yet: the suggestion then has no pages).
+// loadCrawl reads the project's crawl map (nil when there is none yet: the suggestion then has no pages), with the
+// locators a person set on the Data tab.
 func (c Config) loadCrawl() (*Crawl, error) {
+	cr, err := c.loadCrawlRaw()
+	if cr != nil {
+		applyOverrides(cr, c.loadOverrides())
+	}
+	return cr, err
+}
+
+// loadCrawlRaw: the crawl as the crawler wrote it.
+func (c Config) loadCrawlRaw() (*Crawl, error) {
 	raw, err := os.ReadFile(c.crawlPath())
 	if err != nil {
 		return nil, nil

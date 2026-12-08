@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 )
 
@@ -44,6 +47,70 @@ func (c Config) designView() http.Handler {
 		}
 		reply(200, d)
 	})
+	mux.HandleFunc("/api/runs", func(w http.ResponseWriter, r *http.Request) { // the earlier draft runs, newest first, to reopen
+		type row struct {
+			Run         string `json:"run"`
+			Drafts      int    `json:"drafts"`
+			Pass        int    `json:"pass"`
+			Saved       int    `json:"saved"`
+			Requirement string `json:"requirement"`
+		}
+		paths, _ := filepath.Glob(filepath.Join(c.Out, "design", "*", "design.json"))
+		sort.Sort(sort.Reverse(sort.StringSlice(paths))) // folder names are timestamps
+		rows := []row{}
+		for _, p := range paths {
+			d, err := c.LoadDesign(filepath.Dir(p))
+			if err != nil {
+				continue
+			}
+			rw := row{Run: filepath.Base(filepath.Dir(p)), Drafts: len(d.Drafts), Requirement: d.Requirement}
+			for _, x := range d.Drafts {
+				if x.OK {
+					rw.Pass++
+				}
+				if x.Case != "" {
+					rw.Saved++
+				}
+			}
+			rows = append(rows, rw)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(rows)
+	})
+	mux.HandleFunc("/api/run", func(w http.ResponseWriter, r *http.Request) { // one earlier run, to read, edit and save
+		w.Header().Set("Content-Type", "application/json")
+		dir := filepath.Join(c.Out, "design", filepath.Base(r.URL.Query().Get("run"))) // inside this project's design folder
+		d, err := c.LoadDesign(dir)
+		if err != nil {
+			w.WriteHeader(404)
+			json.NewEncoder(w).Encode(map[string]string{"error": "no such run"})
+			return
+		}
+		d.Dir = dir
+		json.NewEncoder(w).Encode(d)
+	})
+	mux.HandleFunc("/api/recheck", func(w http.ResponseWriter, r *http.Request) { // a person's edits, judged again without the model
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(code int, v any) { w.WriteHeader(code); json.NewEncoder(w).Encode(v) }
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			reply(405, map[string]string{"error": "POST JSON only"})
+			return
+		}
+		var in struct {
+			Run    string  `json:"run"`
+			Drafts []Draft `json:"drafts"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		d, err := c.Recheck(filepath.Join(c.Out, "design", filepath.Base(in.Run)), in.Drafts) // inside this project's design folder
+		if err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		reply(200, d)
+	})
 	mux.HandleFunc("/api/save", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		reply := func(code int, v any) { w.WriteHeader(code); json.NewEncoder(w).Encode(v) }
@@ -52,7 +119,9 @@ func (c Config) designView() http.Handler {
 			return
 		}
 		var in struct {
-			Run string `json:"run"`
+			Run     string   `json:"run"`
+			IDs     []string `json:"ids"`     // only these drafts; none = every passing one
+			Confirm []string `json:"confirm"` // these keep their expected results "to confirm" until a first run
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
 			reply(400, map[string]string{"error": err.Error()})
@@ -65,7 +134,12 @@ func (c Config) designView() http.Handler {
 			reply(400, map[string]string{"error": err.Error()})
 			return
 		}
-		keys, err := c.saveDrafts(&d)
+		for i := range d.Drafts {
+			if slices.Contains(in.Confirm, d.Drafts[i].ID) && d.Drafts[i].Case == "" {
+				d.Drafts[i].Confirm = true
+			}
+		}
+		keys, err := c.saveDrafts(&d, in.IDs...)
 		if err == nil {
 			err = writeJSON(filepath.Join(run, "design.json"), d)
 		}
@@ -78,6 +152,44 @@ func (c Config) designView() http.Handler {
 			runs = append(runs, c.automateSaved(k))
 		}
 		reply(200, map[string]any{"keys": keys, "runs": runs})
+	})
+	mux.HandleFunc("/api/observed", func(w http.ResponseWriter, r *http.Request) { // what a to-confirm case's first run saw appear
+		w.Header().Set("Content-Type", "application/json")
+		key := r.URL.Query().Get("key")
+		if !caseFile.MatchString(key + ".md") {
+			w.WriteHeader(400)
+			json.NewEncoder(w).Encode(map[string]string{"error": "not a case key"})
+			return
+		}
+		b, err := os.ReadFile(filepath.Join(c.bundleDir(key), "observed.json"))
+		if err != nil {
+			w.WriteHeader(404)
+			json.NewEncoder(w).Encode(map[string]string{"error": key + " has no first run recorded yet: run it, then pick"})
+			return
+		}
+		w.Write(b)
+	})
+	mux.HandleFunc("/api/confirm", func(w http.ResponseWriter, r *http.Request) { // the person's picks become the expected results
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(code int, v any) { w.WriteHeader(code); json.NewEncoder(w).Encode(v) }
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			reply(405, map[string]string{"error": "POST JSON only"})
+			return
+		}
+		var in struct {
+			Key   string      `json:"key"`
+			Picks []string    `json:"picks"` // lines the page showed: "The page shows ..."
+			Rows  []resultRow `json:"rows"`  // rows whose value a person knows stays: "The "label" row shows "value"."
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := c.confirmExpected(in.Key, in.Picks, in.Rows); err != nil {
+			reply(400, map[string]string{"error": err.Error()})
+			return
+		}
+		reply(200, map[string]any{"key": in.Key})
 	})
 	mux.HandleFunc("/api/inputs", func(w http.ResponseWriter, r *http.Request) { // the pages and every input the crawl knows
 		w.Header().Set("Content-Type", "application/json")
@@ -240,6 +352,7 @@ textarea{width:100%;min-height:110px;box-sizing:border-box;font:14px system-ui;p
 button{font:14px system-ui;padding:7px 14px;border-radius:6px;border:1px solid #888;background:#fff;cursor:pointer}
 button.go{background:#2857d6;border-color:#2857d6;color:#fff}button:disabled{opacity:.45;cursor:not-allowed}
 .card{border:1px solid #ccc;border-radius:8px;padding:10px 12px;margin:10px 0}
+.card input{width:100%;box-sizing:border-box;font:14px system-ui;padding:4px 8px;margin:2px 0}.card textarea{min-height:0}#msg{font-weight:600}
 .ok{color:#17773b;font-weight:600}.bad{color:#b42318;font-weight:600}
 small{color:#666}ol,ul{margin:4px 0 4px 20px;padding:0}
 #msg{margin:8px 0;color:#444}
@@ -247,12 +360,13 @@ small{color:#666}ol,ul{margin:4px 0 4px 20px;padding:0}
 </style></head><body>
 <p><b>Draft test cases from a requirement</b> <small>The drafts are checked against this app's crawl; nothing is saved until you press Save.</small></p>
 <div style="position:relative"><textarea id=req placeholder="Page: /Tarjetas&#10;The Tarjetas page shows the buttons &quot;Agregar&quot; and &quot;Procesar&quot;."></textarea><div id=slash></div></div>
-<p><button class=go id=draft onclick=draft()>Draft cases</button> <button id=save onclick=save() disabled>Save passing drafts to cases/</button></p>
+<p><button class=go id=draft onclick=draft()>Draft cases</button> <button id=recheck onclick=recheck() disabled>Recheck edits</button> <button id=save onclick=save(null) disabled>Save passing drafts to cases/</button></p>
+<p><small>Earlier drafts</small> <select id=runSel onchange=openRun()></select></p>
+<div id=msg></div><div id=out></div>
 <div class=card><b>Page</b> <small>the pages the crawl knows: picking one sets the requirement's Page line. In the requirement, type / to insert a name this page shows</small><div><select id=pageSel onchange=pickPage()></select></div></div>
 <div class=card><b>Describe this page</b> <small>what the page does, in any words. The fields, buttons and dropdown options it names are checked against the crawl; what the crawl does not have becomes a question beside its input</small><textarea id=desc placeholder="e.g. This page charges big-ticket orders: a 10-digit order number, a store dropdown with Suburbia or Liverpool, and it shows the results at the end"></textarea><div><button onclick=describe()>Save description</button></div></div>
 <div class=card><b>What the page has</b> <small>tick what this page uses; ticked items join the spine as matched, and anything the crawl lacks becomes a question</small><div id=inv>Choose a page to see its inventory.</div><div><button onclick=addPicked()>Add ticked</button></div></div>
 <div class=card><div id=msgBox></div><b>Inputs</b> <small>what the app shows: pick a value, or type one, then save it to .env (a name already in .env is never overwritten)</small><div id=inputsBody></div></div>
-<div id=msg></div><div id=out></div>
 <script>
 const $=id=>document.getElementById(id);
 let allInputs=[], allSweeps=[], allLocators={}, allSpines=[], qsNow=[], slashAt=-1, slashItems=[];
@@ -427,45 +541,203 @@ function pickPage(){
   if(lines.length&&/^Page:/i.test(lines[0].trim())) lines[0]=line; else lines.unshift(line);
   req.value=lines.join('\n');
 }
-loadInputs();
+loadInputs(); loadRuns();
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let run='';
 async function post(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw new Error(j.error||'failed');return j}
 async function draft(){
   const req=$('req').value.trim(); if(!req){$('msg').textContent='Write the requirement first.';return}
-  $('draft').disabled=true; $('save').disabled=true; $('out').innerHTML=''; run='';
+  $('draft').disabled=true; $('save').disabled=true; $('recheck').disabled=true; $('out').innerHTML=''; run=''; needs=[];
   $('msg').textContent='Drafting... this runs on the local model and can take a minute.';
   try{
-    const d=await post('api/draft',{requirement:req}); run=d.dir;
-    const list=(d.drafts||[]).map(r=>'<div class=card><b>'+esc(r.draft.name)+'</b> '+(r.ok?'<span class=ok>passed</span>':'<span class=bad>rejected</span>')+(r.case?' <small>saved as '+esc(r.case)+'</small>':'')+
-      '<div><small>Precondition</small> '+esc(r.draft.precondition||'(app default)')+'</div>'+
-      '<ol>'+(r.draft.steps||[]).map(s=>'<li>'+esc(s)+'</li>').join('')+'</ol>'+
-      '<ul>'+(r.draft.expected||[]).map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul>'+
-      (r.problems&&r.problems.length?'<small class=bad>'+r.problems.map(esc).join('<br>')+'</small>':'')+'</div>').join('');
-    $('out').innerHTML=needsHTML(d.needs)+(list||'<p>No cases came back.</p>');
-    $('msg').textContent='Model '+d.model+' · '+d.tokens+' tokens · '+(d.drafts||[]).filter(r=>r.ok).length+' of '+(d.drafts||[]).length+' passed.';
-    $('save').disabled=!(d.drafts||[]).some(r=>r.ok&&!r.case);
-  }catch(e){$('msg').textContent=e.message}
+    const d=await post('api/draft',{requirement:req}); run=d.dir; needs=d.needs||[];
+    showRun(d,'Model '+d.model+' · '+d.tokens+' tokens · '); loadRuns(d.dir);
+  }catch(e){$('msg').textContent='No drafts: '+e.message}
   $('draft').disabled=false;
+}
+let needs=[];
+async function loadRuns(pick){
+  try{
+    const rows=await (await fetch('api/runs')).json();
+    $('runSel').innerHTML='<option value="">('+rows.length+' earlier runs: pick one to read or edit)</option>'+rows.map(r=>
+      '<option value="'+esc(r.run)+'">'+esc(r.run)+' · '+r.pass+'/'+r.drafts+' pass'+(r.saved?' · '+r.saved+' saved':'')+(r.requirement?' · '+esc(r.requirement.replace(/^\s*page:.*\n?/i,'').slice(0,70)):'')+'</option>').join('');
+    if(pick)$('runSel').value=pick.split('/').pop();
+  }catch(e){$('msg').textContent='could not list the earlier drafts: '+e.message}
+}
+async function openRun(){
+  const name=$('runSel').value; if(!name)return;
+  const r=await fetch('api/run?run='+encodeURIComponent(name)); const d=await r.json();
+  if(!r.ok){$('msg').textContent=d.error;return}
+  run=d.dir; needs=d.needs||[];
+  if(d.requirement)$('req').value=d.requirement;
+  showRun(d,name+' · '+(d.requirement?'':'drafted before edits were kept: it can be read, not rechecked · '));
+}
+// each draft is editable until it is saved: one step or expected result per line, then Recheck (no model call)
+function showRun(d,prefix){
+  const ds=d.drafts||[];
+  const list=ds.map((r,i)=>{
+    const head='<b>'+esc(r.id)+'</b> '+(r.ok?'<span class=ok>passes</span>':r.stepsOk?'<span class=ok>steps pass</span>':'<span class=bad>rejected</span>')+(r.case?' <small>saved as '+esc(r.case)+'</small>':'');
+    const one=(r.ok||r.stepsOk)?' <button class=one onclick="save([\''+esc(r.id)+'\'])">Save only this draft</button>':'';
+    // the first run confirms them from what its last step changed; the pick list stays for a person to change them
+    const conf=r.case?'':(r.ok||r.stepsOk)?'<div><label><input type=checkbox class=conf data-id="'+esc(r.id)+'"'+(r.ok?'':' checked disabled')+'> <small>Take the expected results from the first run</small></label></div>':'';
+    const pick=r.case&&r.confirm?' <button onclick="pickFor(\''+esc(r.case)+'\')">Pick expected results</button><div id="pick-'+esc(r.case)+'"></div>':'';
+    const probs=r.problems&&r.problems.length?'<div class=bad><small>'+r.problems.map(esc).join('<br>')+'</small></div>':'';
+    if(r.case)return '<div class=card>'+head+' '+esc(r.draft.name)+pick+'<ol>'+(r.draft.steps||[]).map(s=>'<li>'+esc(s)+'</li>').join('')+'</ol><ul>'+(r.draft.expected||[]).map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul></div>';
+    return '<div class=card data-i='+i+'>'+head+one+probs+conf+
+      '<div><small>Name</small><input data-f=name value="'+esc(r.draft.name)+'" oninput=edited()></div>'+
+      '<div><small>Precondition</small><input data-f=precondition value="'+esc(r.draft.precondition||'')+'" oninput=edited()></div>'+
+      '<div><small>Steps, one per line</small><textarea data-f=steps rows='+((r.draft.steps||[]).length+1)+' oninput=edited()>'+esc((r.draft.steps||[]).join('\n'))+'</textarea></div>'+
+      '<div><small>Expected results, one per line</small><textarea data-f=expected rows='+((r.draft.expected||[]).length+1)+' oninput=edited()>'+esc((r.draft.expected||[]).join('\n'))+'</textarea></div></div>';
+  }).join('');
+  drafts=ds;
+  $('out').innerHTML=(list||'<p>No cases came back.</p>')+needsHTML(needs); // the drafts first: the needs list can run long
+  $('msg').textContent=prefix+ds.filter(r=>r.ok).length+' of '+ds.length+' pass.'+(ds.some(r=>!r.ok&&!r.case)?' Edit a rejected draft and press Recheck.':'');
+  $('save').disabled=!ds.some(r=>(r.ok||r.stepsOk)&&!r.case); $('recheck').disabled=true;
+}
+let drafts=[];
+function edited(){ $('recheck').disabled=false; $('save').disabled=true; document.querySelectorAll('button.one').forEach(b=>b.disabled=true); $('msg').textContent='Edited: press Recheck before saving.' }
+function lines(t){return t.split('\n').map(s=>s.trim()).filter(Boolean)}
+async function recheck(){
+  if(!run)return;
+  const sent=drafts.map((r,i)=>{
+    const card=document.querySelector('.card[data-i="'+i+'"]'); if(!card)return r.draft;
+    const f=k=>card.querySelector('[data-f='+k+']').value;
+    return {name:f('name').trim(),precondition:f('precondition').trim(),steps:lines(f('steps')),expected:lines(f('expected'))};
+  });
+  $('recheck').disabled=true; $('msg').textContent='Rechecking...';
+  try{ showRun(await post('api/recheck',{run:run,drafts:sent}),'Rechecked · ') }
+  catch(e){ $('msg').textContent='Recheck failed: '+e.message; $('recheck').disabled=false }
 }
 function needsHTML(needs){
   if(!needs||!needs.length)return '';
-  return '<div class=card><b>What you need to fill in</b><ul>'+needs.map(n=>{
+  return '<details class=card><summary><b>What you need to fill in</b> ('+needs.length+')</summary><ul>'+needs.map(n=>{
     if(n.kind==='value')return '<li><b>'+esc(n.name)+'</b> · <span class="'+(n.status==='defined in .env'?'ok':'bad')+'">'+esc(n.status)+'</span> <small>'+esc(n.hint)+'</small></li>';
     if(n.kind==='options')return '<li><b>'+esc(n.name)+'</b> · options: '+(n.values||[]).map(esc).join(', ')+'</li>';
     return '<li><b>Table title</b> · '+(n.name?'"'+esc(n.name)+'" (confirm it)':'not named: '+esc(n.hint))+'</li>';
-  }).join('')+'</ul></div>';
+  }).join('')+'</ul></details>';
 }
-async function save(){
+async function save(ids){
   if(!run)return; $('save').disabled=true; $('out').innerHTML='<p><small>saving and automating the cases…</small></p>';
   try{
-    const j=await post('api/save',{run:run});
+    const confirm=[...document.querySelectorAll('input.conf:checked')].map(b=>b.dataset.id);
+    const j=await post('api/save',ids?{run:run,ids:ids,confirm:confirm}:{run:run,confirm:confirm});
     if(!j.keys||!j.keys.length){ $('msg').textContent='Nothing to save: every passing draft is saved already.'; $('out').innerHTML=''; return }
-    $('msg').textContent='Saved to cases/: '+j.keys.join(', ')+'.';
-    $('out').innerHTML='<b>Automated</b>'+(j.runs||[]).map(r=>'<div>'+esc(r.key)+(r.title?' · '+esc(r.title):'')+' — <b>'+esc(r.status)+'</b>'+(r.detail&&r.detail.length?' <small>'+esc(r.detail.join(' · '))+'</small>':'')+'</div>').join('');
+    $('msg').textContent='Saved to cases/: '+j.keys.join(', ')+'.'; loadRuns(run);
+    $('out').innerHTML='<b>Automated</b>'+(j.runs||[]).map(r=>'<div>'+esc(r.key)+(r.title?' · '+esc(r.title):'')+' — <b>'+esc(r.status)+'</b>'+(r.detail&&r.detail.length?' <small>'+esc(r.detail.join(' · '))+'</small>':'')+
+      ' <button onclick="pickFor(\''+esc(r.key)+'\')">Pick expected results</button><div id="pick-'+esc(r.key)+'"></div></div>').join('');
   }catch(e){$('msg').textContent=e.message; $('save').disabled=false}
 }
+// the first run's new lines, to tick: the ticked ones become "The page shows ..." in the case
+async function pickFor(key){
+  const box=$('pick-'+key); box.innerHTML='<small>loading…</small>';
+  const r=await fetch('api/observed?key='+encodeURIComponent(key)); const j=await r.json();
+  if(!r.ok){box.innerHTML='<small class=bad>'+esc(j.error)+'</small>';return}
+  const rows=j.rows_added||[], sq=t=>t.replace(/\s+/g,'');
+  const inRows=new Set(rows.flatMap(r=>[sq(r.label),sq(r.value)])); // a row's label and value are listed once, as the row
+  const ls=(j.lines_added||[]).filter(l=>!inRows.has(sq(l)));
+  if(!ls.length&&!rows.length){box.innerHTML='<small class=bad>The first run saw nothing new appear after the last step.</small>';return}
+  // a row's label is always safe to expect; its value only when the person knows it stays the same run after run
+  box.innerHTML='<small>The draft guessed: '+(j.guesses||[]).map(esc).join(' · ')+'</small>'+
+    (rows.length?'<div><b>Rows</b> <small>tick "shown" for the label, "value" only if that value never changes between runs</small></div>'+rows.map(r=>
+      '<div><label><input type=checkbox class="pk" value="'+esc(r.label)+'"> shown</label> <label><input type=checkbox class="pr" data-l="'+esc(r.label)+'" data-v="'+esc(r.value)+'"> value</label> <b>'+esc(r.label)+'</b> '+esc(r.value)+'</div>').join(''):'')+
+    (ls.length?'<div><b>Texts</b></div>':'')+
+    ls.map(l=>'<div><label><input type=checkbox class="pk" value="'+esc(l)+'"> '+esc(l)+'</label></div>').join('')+
+    '<button onclick="confirmPicks(\''+esc(key)+'\')">Use the ticked lines as expected results</button>';
+}
+async function confirmPicks(key){
+  const box=$('pick-'+key);
+  const picks=[...new Set([...box.querySelectorAll('input.pk:checked')].map(b=>b.value))];
+  const rows=[...box.querySelectorAll('input.pr:checked')].map(b=>({label:b.dataset.l,value:b.dataset.v}));
+  try{ await post('api/confirm',{key:key,picks:picks,rows:rows}); box.innerHTML='<small class=ok>'+esc(key)+' now expects '+(picks.length+rows.length)+' result(s); test rendered. Run it when ready.</small>' }
+  catch(e){ box.insertAdjacentHTML('beforeend','<div class=bad><small>'+esc(e.message)+'</small></div>') }
+}
 </script></body></html>`
+
+// confirmExpected: the "(to confirm)" expected results of cases/KEY.md give way to what the person picked
+// from the first run, and the test is rendered again (not run: the person runs it when they choose).
+func (c Config) confirmExpected(key string, picks []string, rows []resultRow) error {
+	if !caseFile.MatchString(key + ".md") {
+		return fmt.Errorf("not a case key: %q", key)
+	}
+	path := filepath.Join(c.localCaseDir(), key+".md")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	md, err := confirmedCase(string(b), picks, rows)
+	if err != nil {
+		return fmt.Errorf("cases/%s.md: %w", key, err)
+	}
+	var seen observedRun // the run's page state is kept for later drafts, with what the person confirmed of it
+	if raw, err := os.ReadFile(filepath.Join(c.bundleDir(key), "observed.json")); err == nil && json.Unmarshal(raw, &seen) == nil && seen.Page != "" {
+		var conf []string
+		for _, ln := range strings.Split(md, "\n") {
+			if t := strings.TrimSpace(ln); strings.HasPrefix(t, "- The page shows ") || strings.Contains(t, `" row shows "`) {
+				conf = append(conf, strings.TrimPrefix(t, "- "))
+			}
+		}
+		if err := c.saveResult(pageResult{Page: seen.Page, After: seen.After, Lines: seen.Lines, Rows: seen.Rows, Columns: seen.Columns, Confirmed: conf}); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(path, []byte(md), 0o644); err != nil {
+		return err
+	}
+	issues, err := localIssues(c.localCaseDir(), key)
+	if err == nil && len(issues) == 0 {
+		err = fmt.Errorf("cases/%s.md was not found", key)
+	}
+	if err == nil {
+		_, err = c.Ingest(issues[0])
+	}
+	if err != nil {
+		return err
+	}
+	os.Remove(filepath.Join(c.bundleDir(key), "observed.json"))
+	r := c
+	r.PortalURL = "" // render only
+	if run := r.Route(key, "automate"); run.Status == "needs-review" {
+		return fmt.Errorf("%s: %s", key, strings.Join(run.Detail, " · "))
+	}
+	return nil
+}
+
+// confirmedCase swaps the "(to confirm)" expected results of a case for the picked lines.
+func confirmedCase(md string, picks []string, rows []resultRow) (string, error) {
+	q := func(s string) string { return strings.TrimSpace(strings.ReplaceAll(s, `"`, "'")) } // a quote would end the sentence the renderer reads
+	var keep []string
+	for _, p := range picks {
+		if p = q(p); p != "" {
+			keep = append(keep, fmt.Sprintf(`The page shows "%s".`, p))
+		}
+	}
+	for _, r := range rows {
+		if l, v := q(r.Label), q(r.Value); l != "" && v != "" {
+			keep = append(keep, fmt.Sprintf(`The "%s" row shows "%s".`, l, v))
+		}
+	}
+	if len(keep) == 0 {
+		return "", fmt.Errorf("pick at least one line the page showed")
+	}
+	var out []string
+	placed := false
+	for _, ln := range strings.Split(md, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(ln), "- "+toConfirm) {
+			if !placed {
+				for _, p := range keep {
+					out = append(out, "  - "+p)
+				}
+				placed = true
+			}
+			continue
+		}
+		out = append(out, ln)
+	}
+	if !placed {
+		return "", fmt.Errorf("no expected result to confirm")
+	}
+	return strings.Join(out, "\n"), nil
+}
 
 // automateSaved: a case saved in cases/ gets the same steps the poll gives it: read it, store it, automate it.
 func (c Config) automateSaved(key string) Run {

@@ -29,6 +29,7 @@ ACTIONS = [  # (regex, op) - first match wins; groups become the op's arguments
     (r'^Navigate to (/\S*?)\.?$', "nav"),
     (r'^Verify "(.+?)" is (enabled|disabled)\.?$', "state"),
     (r'^Click "(.+?)" and capture the downloaded file\.?$', "download"),
+    (r'^Remember "(.+?)" as \[([A-Za-z][A-Za-z0-9_]*)\]\.?$', "remember"),  # a value the app makes, for a later step
     (r'^(?:Click|Press) "(.+?)"\.?$', "click"),
     (r'^Double-click "(.+?)"\.?$', "dblclick"),
     (r'^Upload (\S+) \(binary content, (.+?)\)\.?$', "upload_binary"),
@@ -39,6 +40,8 @@ ACTIONS = [  # (regex, op) - first match wins; groups become the op's arguments
     (r'^(?:Select|Choose) "(.+?)" in "(.+?)"\.?$', "select_in"),  # a value with spaces or commas: quoted, field named after it
     (r'^Select (.+?) (\S+?)\.?$', "select"),
 ]
+TYPED = re.compile(r'^(Enter|Select|Choose) (.+?) `([^`]+)`\.?$')  # the field, then the value as the step wrote it
+TO_CONFIRM = re.compile(r"^\(to confirm\)\s*", re.I)
 PRECONDITIONS = [  # searched anywhere in the precondition text
     (r'mocked to return HTTP (\d{3}) after (?:a )?([\d.]+) ?s', "mock_post"),
 ]
@@ -54,6 +57,7 @@ EXPECTED = [
     (r'^Orders? .*\bappears?\b.*$', "numbers_visible"),
     (r'^No .*"(.+?)".* appears\.?$', "text_hidden"),
     (r'^The "(.+?)" .*disappears\.?$', "text_hidden"),
+    (r'^The "(.+?)" row shows "(.+?)"\.?$', "row_value"),
     (r'^The page shows "(.+?)"\.?$', "text_visible"),
     (r'^.*\bappears in "(.+?)"\.?$', "text_visible"),
 ]
@@ -87,13 +91,26 @@ def parse(rules, text, search=False):
     return None, ()
 
 
+def remembered_var(name):
+    return "recordado_" + slug(name)
+
+
+def value_expr(text, remembered):
+    """A text an expected result looks for: a [NAME] remembered earlier in the test is that variable, else the literal."""
+    m = re.fullmatch(r"\[([A-Za-z][A-Za-z0-9_]*)\]", text.strip())
+    return remembered_var(m.group(1)) if m and m.group(1) in remembered else repr(text)
+
+
 # ---- per-case analysis -----------------------------------------------------------------------
 def analyse(case):
     token = slug(case["id"])
-    steps, pending, data = [], [], {}
+    steps, pending, data, remembered = [], [], {}, set()
     for s in case["steps"]:
         text = plain(s["action"])
         op, g = parse(ACTIONS, text)
+        typed = TYPED.match(s["action"].strip())  # a backticked value is whole even with spaces: "Banda)" is not the option
+        if typed and op in ("fill", "select"):
+            g = (plain(typed.group(2)), typed.group(3))
         if op == "select_in":  # the same step as "Select <field> <value>", only the value may have spaces
             op, g = "select", (g[1], g[0])
         if op is None:
@@ -105,15 +122,23 @@ def analyse(case):
                 col, k = f"{slug(g[0])}_{k}", k + 1
             # [NAME] is a variable in the app's .env: the CSV holds ENV:NAME, so the value never lives in the case or the CSV
             bracket = re.fullmatch(r"\[([A-Za-z][A-Za-z0-9_]*)\]", g[1].strip())
-            data[col] = "ENV:" + bracket.group(1) if bracket else g[1]
+            if bracket and bracket.group(1) in remembered:  # read from the page earlier in this test: no CSV column
+                col = remembered_var(bracket.group(1))
+            else:
+                data[col] = "ENV:" + bracket.group(1) if bracket else g[1]
+        if op == "remember":
+            remembered.add(g[1])
         steps.append({"n": s["n"], "text": text, "op": op, "g": g, "col": col})
     expected = []
     for e in case.get("expected", []):
         text = plain(e["text"])
+        if TO_CONFIRM.match(text):  # a guess until the first run: that run records what appeared, a person picks
+            expected.append({"text": text, "op": "observe", "g": ()})
+            continue
         op, g = parse(EXPECTED, text)
         expected.append({"text": text, "op": op, "g": g})
     pre_op, pre_g = parse(PRECONDITIONS, plain(case.get("precondition", "")), search=True)
-    return {"token": token, "steps": steps, "pending": pending, "expected": expected, "data": data,
+    return {"token": token, "steps": steps, "pending": pending, "expected": expected, "data": data, "remembered": remembered,
             "pre": {"op": pre_op, "g": pre_g}}
 
 
@@ -249,6 +274,9 @@ def build_calls(app, a, defaults):
     add_step(f"Archivo descargado: {{os.path.basename(path)}}", "Exitoso")
     return path''')
                 line = f"archivo_descargado = co.{n}(driver, DOWNLOADS_DIR, CASO_ID)"
+        elif op == "remember":
+            n = app.flujo("recordar_valor_flujo", REMEMBER)
+            line = f"{remembered_var(g[1])} = co.{n}(driver, {g[0]!r})"
         elif op == "fill":
             ctx["first_input"] = i if ctx["first_input"] is None else ctx["first_input"]
             f = slug(g[0])
@@ -315,9 +343,10 @@ def build_calls(app, a, defaults):
 
 
 TEXT_CHECKS = {  # shared by every case: identical source whichever case registers it first
-    "visible": '''def verificar_texto_visible_flujo(driver, texto):
-    """Verifica que el texto esté visible."""
-    expect(driver.page.get_by_text(texto).first).to_be_visible()
+    # a result can take as long as the backend does (JMeter, a charge): the same wait as the section check
+    "visible": '''def verificar_texto_visible_flujo(driver, texto, timeout_ms=180000):
+    """Verifica que el texto esté visible (espera lo que tarde el backend en responder)."""
+    expect(driver.page.get_by_text(texto).first).to_be_visible(timeout=timeout_ms)
     add_step(f"El texto '{texto}' está visible.", "Exitoso")''',
     # shortcut: "in the section" = after its title in document order; enough while no later section repeats the
     # value. Waits as long as the backend may take to answer (JMeter is cut at 180 s).
@@ -333,15 +362,124 @@ TEXT_CHECKS = {  # shared by every case: identical source whichever case registe
 }
 
 
+# A row is an element with two children: a label with no children of its own, then its value (a <span>/<span>,
+# <dt>/<dd> or <th>/<td> pair). Text nodes are joined with spaces so "02" + a "Declinado" badge reads "02 Declinado".
+# Called with a label: that row's value, or null. Without: every visible row.
+ROWS_JS = """(only) => {
+  const txt = e => { const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT), out = [];
+    while (w.nextNode()) { const t = w.currentNode.nodeValue.trim(); if (t) out.push(t); } return out.join(' '); };
+  const rows = [], seen = new Set();
+  for (const e of document.body.querySelectorAll('*')) {
+    if (e.children.length !== 2 || !e.getClientRects().length) continue;
+    const [a, b] = e.children;
+    if (a.children.length) continue;
+    const k = txt(a), v = txt(b);
+    if (!k || !v || k.length > 40 || v.length > 120 || seen.has(k)) continue;
+    if (only != null) { if (k === only) return v; continue; }
+    seen.add(k); rows.push({label: k, value: v});
+  }
+  return only != null ? null : rows;
+}"""
+
+ROW_CHECK = f'''def verificar_fila_flujo(driver, etiqueta, valor, timeout_ms=15000):
+    """Verifica que la fila con esa etiqueta muestre el valor (una respuesta tarda: reintenta hasta el límite)."""
+    import time
+    fin, visto = time.time() + timeout_ms / 1000, None
+    while True:
+        visto = driver.page.evaluate({ROWS_JS!r}, etiqueta)
+        if (visto is not None and valor in visto) or time.time() > fin:
+            break
+        time.sleep(0.5)
+    assert visto is not None and valor in visto, f"La fila '{{etiqueta}}' muestra {{visto!r}}, no '{{valor}}'"
+    add_step(f"La fila '{{etiqueta}}' muestra '{{valor}}'.", "Exitoso")'''
+
+# A line that says the app is still working: the result is not there yet, whatever else stopped changing.
+FAILED = r"\berror\b|fall[óo]|failed"  # an app that failed stops working on it, even with its bar part-way
+BUSY = r"^(?!100(\.0+)?\s*%)\d+(\.\d+)?\s*%$|procesando|en proceso|ejecutando|cargando|conectando|processing|loading|running"
+
+# The visible column headers of the page's tables (a table the app fills after an action names its columns here).
+COLUMNS_JS = """() => [...new Set([...document.querySelectorAll('th, [role=columnheader]')]
+  .filter(e => e.getClientRects().length).map(e => e.innerText.replace(/\\s+/g, ' ').trim()).filter(Boolean))]"""
+
+# The cell under a column header, in the first row below it that has one (a table the app just filled).
+# shortcut: the first row only; a page that lists older rows first needs "the last row", add it when a case needs it.
+COLUMN_JS = """(label) => {
+  const txt = e => { const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT), out = [];
+    while (w.nextNode()) { const t = w.currentNode.nodeValue.trim(); if (t) out.push(t); } return out.join(' '); };
+  for (const th of document.querySelectorAll('th, [role=columnheader]')) {
+    if (txt(th) !== label || !th.getClientRects().length) continue;
+    const tr = th.parentElement, i = [...tr.children].indexOf(th);
+    const table = th.closest('table, [role=table], [role=grid]');
+    if (!table) continue;
+    const row = [...table.querySelectorAll('tr, [role=row]')].find(r => r !== tr && r.children[i] && txt(r.children[i]));
+    if (row) return txt(row.children[i]);
+  }
+  return null;
+}"""
+
+REMEMBER = f'''def recordar_valor_flujo(driver, etiqueta, timeout_ms=240000):
+    """Lee el valor que la página muestra para la etiqueta (una fila etiqueta-valor o una columna de tabla), para un paso posterior."""
+    import time
+    fin = time.time() + timeout_ms / 1000
+    while True:  # el valor aparece cuando la app termina de procesar
+        valor = driver.page.evaluate({ROWS_JS!r}, etiqueta) or driver.page.evaluate({COLUMN_JS!r}, etiqueta)
+        if valor or time.time() > fin:
+            break
+        time.sleep(0.5)
+    assert valor, f"La página no muestra '{{etiqueta}}': no hay valor que recordar"
+    add_step(f"Se recordó '{{etiqueta}}': {{valor}}.", "Exitoso")
+    return valor'''
+
+OBSERVE = {
+    "observar_flujo": f'''def observar_flujo(driver):
+    """Lo que la página muestra ahora: sus líneas de texto y sus filas etiqueta-valor (para comparar tras el último paso)."""
+    return {{"lines": driver.page.evaluate("() => document.body.innerText.split('\\\\n').map(s => s.trim()).filter(Boolean)"),
+            "rows": driver.page.evaluate({ROWS_JS!r}, None), "columns": driver.page.evaluate({COLUMNS_JS!r})}}''',
+    "guardar_observado_flujo": '''def guardar_observado_flujo(driver, antes, ruta, por_confirmar, despues_de, recordados=None):
+    """Guarda lo que apareció tras el último paso. El resultado esperado se elige después, en el tablero: nada se afirma aquí."""
+    import json, re, time
+    previas = set(antes["lines"])  # una fila vieja del historial (otro proceso, otro error) no dice nada de este
+    nuevas_de = lambda v: [l for l in v["lines"] if l not in previas]
+    ocupada = lambda v: (any(re.search(__BUSY__, l, re.I) for l in nuevas_de(v))
+                         and not any(re.search(__FAILED__, l, re.I) for l in nuevas_de(v)))
+    despues, quieto, fin = observar_flujo(driver), 0, time.time() + 240
+    while (quieto < 4 or ocupada(despues)) and time.time() < fin:  # espera a que la página deje de cambiar y de procesar
+        time.sleep(0.5)
+        ahora = observar_flujo(driver)
+        quieto, despues = (quieto + 1, ahora) if ahora == despues else (0, ahora)
+    vistas, nuevas = set(antes["lines"]), []
+    for l in despues["lines"]:  # ni texto largo ni hexadecimal crudo: cambian en cada corrida
+        if l not in vistas and len(l) <= 120 and not re.fullmatch(r"[0-9a-fA-F\\s]{12,}", l) and l not in nuevas:
+            nuevas.append(l)
+    filas_antes = {(r["label"], r["value"]) for r in antes["rows"]}
+    filas = [r for r in despues["rows"] if (r["label"], r["value"]) not in filas_antes]  # nuevas o con otro valor
+    columnas = [c for c in despues["columns"] if c not in antes["columns"]]
+    from urllib.parse import urlparse
+    with open(ruta, "w", encoding="utf-8") as f:
+        json.dump({"page": urlparse(driver.page.url).path, "after": despues_de, "guesses": por_confirmar,
+                   "lines_added": nuevas[:150], "rows_added": filas[:150], "columns_added": columnas,
+                   "remembered": recordados or {}}, f, ensure_ascii=False, indent=1)
+    add_step(f"Se guardaron {len(nuevas)} textos y {len(filas)} filas nuevas para elegir los resultados esperados.", "Exitoso")'''.replace("__BUSY__", repr(BUSY)).replace("__FAILED__", repr(FAILED)),
+}
+
+
 def build_expected(app, a, ctx):
     """-> [(expected dict, python lines or None, index of the step it follows or None for 'at the end')]"""
     out = []
+    if any(e["op"] == "observe" for e in a["expected"]):
+        for name, src in OBSERVE.items():
+            app.flujo(name, src)
     for e in a["expected"]:
         op, g, line = e["op"], e["g"], None
-        if op in ("text_visible", "text_hidden"):
+        if op == "observe":  # rendered once, around the last step (render_test)
+            continue
+        if op == "row_value":
+            n = app.flujo("verificar_fila_flujo", ROW_CHECK)
+            line = f"co.{n}(driver, {g[0]!r}, {value_expr(g[1], a['remembered'])})"
+        elif op in ("text_visible", "text_hidden"):
             kind = "visible" if op == "text_visible" else "hidden"
             n = app.flujo(f"verificar_texto_{'visible' if kind == 'visible' else 'oculto'}_flujo", TEXT_CHECKS[kind])
-            line = f"co.{n}(driver, {g[0]!r})"
+            line = f"co.{n}(driver, {value_expr(g[0], a['remembered'])})"
         elif op == "state_before_after":  # two checks at two moments: before any input, and right before clicking it
             before, after = ctx["first_input"], ctx["click_index"].get(g[0])
             if before and after != 0:  # both need a step before them to anchor to (index 0 has none)
@@ -482,12 +620,22 @@ def render_test(case, a, calls, ctx, expected, app_name):
     for e, line, anchor in expected:
         if anchor is not None:
             by_anchor.setdefault(anchor, []).append((e, line))
+    guesses = [TO_CONFIRM.sub("", e["text"]) for e in a["expected"] if e["op"] == "observe"]
+    if guesses and not calls:
+        L.append('    antes = {"lines": [], "rows": [], "columns": []}')
     for i, (st, line) in enumerate(calls):
+        if guesses and i == len(calls) - 1:  # what the page shows right before the last step, to see what it adds
+            L.append("    antes = co.observar_flujo(driver)")
         L += ["", f"    # ----- Paso {st['n']}: {st['text']} -----", f"    add_step({st['text']!r}, level=\"business\")"]
         L.append(f"    {line}" if line else "    # PENDIENTE: sin regla para este paso")
         for e, eline in by_anchor.get(i, []):  # an expected result that is true right after this step
             L.append(f"    add_step({('Esperado: ' + e['text'])!r}, level=\"business\")")
             L.append(f"    {eline}")
+    if guesses:
+        L += ["", "    # ----- Resultados por confirmar: se guarda lo que apareció -----",
+              f"    co.guardar_observado_flujo(driver, antes, os.path.join(ROOT_DIR, 'observed.json'), {guesses!r}, "
+              f"{(calls[-1][0]['text'] if calls else '')!r}, "
+              "{" + ", ".join(f"{n!r}: {remembered_var(n)}" for n in sorted(a["remembered"])) + "})"]
     rest = [(e, line) for e, line, anchor in expected if anchor is None]
     if rest:
         L += ["", "    # ----- Resultados esperados -----"]

@@ -93,6 +93,130 @@ class AppSlugTest(unittest.TestCase):
                          ["cobro_ordenes", "portal_qa", "toolshop", "qaportal2_go"])
 
 
+class TypedValueTest(unittest.TestCase):
+    def test_a_backticked_value_with_spaces_stays_whole(self):  # not field "Mensaje Solicitud ... (Compra", option "Banda)"
+        import render_pytest
+        case = {"id": "SPDH-1", "steps": [
+            {"n": "1", "action": "Select Mensaje `Solicitud de Plan 08 (Compra Seteo NIP Banda)`."},
+            {"n": "2", "action": "Select Tipo_Mensaje (EBCDIC, 2 hex) `0`."},
+            {"n": "3", "action": "Enter Referencia `ABC 123`."},
+            {"n": "4", "action": "Enter order number 98."}], "expected": []}
+        steps = render_pytest.analyse(case)["steps"]
+        self.assertEqual([(st["op"], st["g"]) for st in steps], [
+            ("select", ("Mensaje", "Solicitud de Plan 08 (Compra Seteo NIP Banda)")),
+            ("select", ("Tipo_Mensaje (EBCDIC, 2 hex)", "0")),
+            ("fill", ("Referencia", "ABC 123")),
+            ("fill", ("order number", "98"))])
+
+
+class ToConfirmTest(unittest.TestCase):
+    def test_a_result_to_confirm_records_what_appears_and_asserts_nothing(self):
+        case = {"id": "SPDH-9", "name": "Send", "language": "en", "precondition": "",
+                "steps": [{"n": "1", "action": "Navigate to `/SPDH`."}, {"n": "2", "action": 'Click "Enviar".'}],
+                "expected": [{"text": '(to confirm) The page shows "respuesta del switch".'}]}
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "cases"))
+            with open(os.path.join(d, "cases", "SPDH-9.case.json"), "w") as f:
+                json.dump(case, f)
+            subprocess.check_output([sys.executable, os.path.join(HERE, "render_pytest.py"), "--cases", os.path.join(d, "cases"), "--app", "App", "--out", d])
+            body = open(os.path.join(d, "tests", "App", "test_spdh_9.py"), encoding="utf-8").read().split("def test_")[1]
+        self.assertLess(body.index("antes = co.observar_flujo(driver)"), body.index("hacer_clic_enviar"))  # before the last step
+        self.assertIn("guardar_observado_flujo(driver, antes", body)
+        self.assertNotIn("verificar_texto_visible", body)  # a guess is never asserted
+        self.assertNotIn("PENDIENTE", body)
+
+
+class RowValueTest(unittest.TestCase):
+    def test_a_row_sentence_checks_that_row_and_the_module_compiles(self):
+        case = {"id": "SPDH-9", "name": "Send", "language": "en", "precondition": "",
+                "steps": [{"n": "1", "action": "Navigate to `/SPDH`."}, {"n": "2", "action": 'Click "Enviar".'}],
+                "expected": [{"text": 'The "Codigo_Respuesta" row shows "02 Declinado".'}, {"text": '(to confirm) The page shows "x".'}]}
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "cases"))
+            with open(os.path.join(d, "cases", "SPDH-9.case.json"), "w") as f:
+                json.dump(case, f)
+            report = json.loads(subprocess.check_output([sys.executable, os.path.join(HERE, "render_pytest.py"), "--cases", os.path.join(d, "cases"), "--app", "App", "--out", d]))
+            body = open(os.path.join(d, "tests", "App", "test_spdh_9.py"), encoding="utf-8").read()
+            mods = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f.endswith("_module.py")]
+            for m in mods:
+                compile(open(m, encoding="utf-8").read(), m, "exec")
+        self.assertIn("verificar_fila_flujo(driver, 'Codigo_Respuesta', '02 Declinado')", body)
+        self.assertIn("'Click \"Enviar\".', {})", body)  # the observed state is filed under the last step
+        self.assertEqual(report[0]["expected_asserted"], 1)
+        self.assertTrue(mods)
+
+    def test_rows_are_read_like_the_spdh_panel(self):
+        import importlib.util
+        if importlib.util.find_spec("playwright") is None:
+            self.skipTest("playwright not installed")
+        html = """<label>Mensaje</label><input>
+          <div><span>Codigo_Respuesta</span><span>02<span class=badge>Declinado</span></span></div>
+          <div><span>Monto</span><span>00000000</span></div>
+          <div><span>Info_Gral_Usuario</span><div><div><span>a</span><span>b</span></div></div><i></i></div>
+          <div style="display:none"><span>Hidden</span><span>1</span></div>"""
+        # its own process: other tests here stand a fake playwright in sys.modules
+        script = ("import json, sys\nsys.path.insert(0, %r)\nfrom render_pytest import ROWS_JS\n"
+                  "from playwright.sync_api import sync_playwright\nwith sync_playwright() as p:\n"
+                  "    b = p.chromium.launch(); page = b.new_page(); page.set_content(%r)\n"
+                  "    print(json.dumps([page.evaluate(ROWS_JS, None), page.evaluate(ROWS_JS, 'Codigo_Respuesta')])); b.close()\n") % (HERE, html)
+        rows, one = json.loads(subprocess.check_output([sys.executable, "-c", script]))
+        self.assertIn({"label": "Codigo_Respuesta", "value": "02 Declinado"}, rows)
+        self.assertIn({"label": "Monto", "value": "00000000"}, rows)
+        self.assertNotIn("Hidden", [r["label"] for r in rows])
+        self.assertNotIn("Info_Gral_Usuario", [r["label"] for r in rows])
+        self.assertEqual(one, "02 Declinado")
+
+
+class RememberTest(unittest.TestCase):
+    def test_a_value_made_on_one_page_is_typed_on_the_next(self):
+        case = {"id": "PQA-20", "name": "Create then charge", "language": "en", "precondition": "",
+                "steps": [{"n": "1", "action": "Navigate to `/Generacion_Ordenes_BT`."}, {"n": "2", "action": 'Click "Generar".'},
+                          {"n": "3", "action": 'Remember "Orden #" as [ORDER].'}, {"n": "4", "action": "Navigate to `/cobro_ordenes`."},
+                          {"n": "5", "action": "Enter número de orden `[ORDER]`."}, {"n": "6", "action": 'Click "Procesar".'}],
+                "expected": [{"text": 'The page shows "[ORDER]".'}]}
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "cases"))
+            with open(os.path.join(d, "cases", "PQA-20.case.json"), "w") as f:
+                json.dump(case, f)
+            report = json.loads(subprocess.check_output([sys.executable, os.path.join(HERE, "render_pytest.py"), "--cases", os.path.join(d, "cases"), "--app", "App", "--out", d]))
+            body = open(os.path.join(d, "tests", "App", "test_pqa_20.py"), encoding="utf-8").read().split("def test_")[1]
+            csvs = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f.endswith("_data.csv")]
+            csv = open(csvs[0], encoding="utf-8").read() if csvs else ""
+        self.assertEqual(report[0]["pending"], [])
+        self.assertIn("recordado_order = co.recordar_valor_flujo(driver, 'Orden #')", body)
+        self.assertIn("(driver, recordado_order)", body.split("Paso 5")[1].split("Paso 6")[0])  # typed from the page, not .env
+        self.assertIn("verificar_texto_visible_flujo(driver, recordado_order)", body)
+        self.assertNotIn("ENV:ORDER", csv)
+        self.assertLess(body.index("recordar_valor_flujo"), body.index("navegar_a_cobro_ordenes"))
+
+    def test_a_first_run_records_what_it_remembered(self):
+        case = {"id": "PQA-21", "name": "Create then charge", "language": "en", "precondition": "",
+                "steps": [{"n": "1", "action": "Navigate to `/Generacion_Ordenes_BT`."}, {"n": "2", "action": 'Remember "Orden Generada" as [ORDER].'},
+                          {"n": "3", "action": 'Click "Procesar".'}],
+                "expected": [{"text": '(to confirm) The page shows "x".'}]}
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "cases"))
+            with open(os.path.join(d, "cases", "PQA-21.case.json"), "w") as f:
+                json.dump(case, f)
+            subprocess.check_output([sys.executable, os.path.join(HERE, "render_pytest.py"), "--cases", os.path.join(d, "cases"), "--app", "App", "--out", d])
+            body = open(os.path.join(d, "tests", "App", "test_pqa_21.py"), encoding="utf-8").read()
+        self.assertIn("{'ORDER': recordado_order})", body)
+
+
+    def test_the_column_reader_finds_the_new_order(self):
+        import importlib.util
+        if importlib.util.find_spec("playwright") is None:
+            self.skipTest("playwright not installed")
+        html = """<table><thead><tr><th></th><th>Orden #</th><th>Orden Generada</th><th>Tienda</th></tr></thead>
+          <tbody><tr><td>+</td><td>9800074297</td><td>Sí</td><td>0001</td></tr></tbody></table>
+          <div><span>Folio</span><span>F-12</span></div>"""
+        script = ("import json, sys\nsys.path.insert(0, %r)\nfrom render_pytest import COLUMN_JS, ROWS_JS\n"
+                  "from playwright.sync_api import sync_playwright\nwith sync_playwright() as p:\n"
+                  "    b = p.chromium.launch(); page = b.new_page(); page.set_content(%r)\n"
+                  "    print(json.dumps([page.evaluate(COLUMN_JS, 'Orden #'), page.evaluate(COLUMN_JS, 'Nada'), page.evaluate(ROWS_JS, 'Folio')])); b.close()\n") % (HERE, html)
+        self.assertEqual(json.loads(subprocess.check_output([sys.executable, "-c", script])), ["9800074297", None, "F-12"])
+
+
 class StateAfterWithoutClickTest(unittest.TestCase):
     """"X is disabled before ... and enabled after" when the case never clicks X: the "after" check ends the test."""
 

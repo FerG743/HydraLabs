@@ -430,6 +430,13 @@ type Verdict struct {
 func (c Config) verify(key string) Verdict {
 	c.live("verify", key, map[string]any{"show": c.Show})
 	v := c.verifyRun(key)
+	if v.Status == "passed" { // a to-confirm case's run: what its last step triggered becomes its expected results
+		if note, err := c.autoConfirm(key); err != nil {
+			v.Detail = append(v.Detail, "expected results not confirmed: "+err.Error())
+		} else if note != "" {
+			v.Detail = append(v.Detail, note)
+		}
+	}
 	c.live("verified", key, map[string]any{"status": v.Status, "detail": v.Detail, "shot": token(key) + ".png"})
 	return v
 }
@@ -469,7 +476,9 @@ func (c Config) verifyRun(key string) Verdict {
 		return Verdict{Status: "passed"}
 	}
 	msg := strings.TrimSpace(res.Error)
-	if len(res.AbortedWrites) > 0 { // the test needed a real write the safety net refused; not a locator problem
+	// the test needed a real write the safety net refused; not a locator problem. With writes allowed, what is still
+	// refused goes to another host (the app's telemetry, say), so the test's own error decides.
+	if len(res.AbortedWrites) > 0 && !c.AllowWrites {
 		return Verdict{Status: "needs-writes", Detail: []string{"blocked write(s): " + strings.Join(res.AbortedWrites, ", ") + "; set allowWrites in the profile to run for real", msg[:min(300, len(msg))]}}
 	}
 	if envDown.MatchString(msg + " " + string(out.Bytes())) {

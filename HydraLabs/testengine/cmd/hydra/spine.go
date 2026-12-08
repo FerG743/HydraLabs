@@ -39,6 +39,8 @@ const (
 	notOnPage = "not on this page" // the answer that drops the item
 	keepAsIs  = "keep as written"  // the answer that keeps the description's name though the crawl lacks it
 	notNeeded = "not needed"       // the answer that drops a phrase no item covers
+	// the answer for a phrase that says what the page is for: the model reads the whole description, so no item is made
+	justContext = "just context (what the page is for)"
 )
 
 var spineSlug = regexp.MustCompile(`[^a-z0-9]+`)
@@ -330,7 +332,7 @@ func (c Config) AnswerSpine(page, id, answer string) (Spine, error) {
 			c.recheckOptions(&s, it.Name, answer)
 		}
 		switch answer {
-		case notOnPage, notNeeded:
+		case notOnPage, notNeeded, justContext:
 			it.Status = "dropped"
 		case keepAsIs:
 			it.Status = "kept"
@@ -464,7 +466,7 @@ func editDistance(a, b string) int {
 
 func pageElements(cr *Crawl, page string) ([]CrawlElement, bool) {
 	for _, p := range cr.Pages {
-		if pagePath(p.URL) == page {
+		if strings.EqualFold(pagePath(p.URL), page) { // the requirement's path is lowercase: /spdh is /SPDH
 			return p.Elements, true
 		}
 	}
@@ -627,7 +629,7 @@ func uncoveredPhrases(description string, names []string) []string {
 func phraseQuestion(phrase string) SpineItem {
 	return SpineItem{Kind: "phrase", Name: phrase, Said: phrase, Status: "question",
 		Question: fmt.Sprintf("the description says %q, and no item of the page covers it. Which is it?", phrase),
-		Options:  []string{"add as field", "add as button", "add as result", "add as precondition", notNeeded}}
+		Options:  []string{justContext, "add as field", "add as button", "add as result", "add as precondition", notNeeded}}
 }
 
 func samePhrase(items []SpineItem, phrase string) (SpineItem, bool) {

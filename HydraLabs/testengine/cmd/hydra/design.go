@@ -5,15 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Stage 0, design: a requirement in, test cases drafted, a person approves. The model only chooses steps and expected
@@ -36,17 +39,20 @@ type DraftResult struct {
 	Draft    Draft    `json:"draft"`
 	OK       bool     `json:"ok"`
 	Problems []string `json:"problems,omitempty"`
-	Issue    string   `json:"issue,omitempty"` // the Jira key once created
-	Case     string   `json:"case,omitempty"`  // the cases/ key once saved
+	StepsOK  bool     `json:"stepsOk,omitempty"` // every problem, if any, is about the expected results
+	Confirm  bool     `json:"confirm,omitempty"` // saved with its expected results "to confirm": the first run shows what appeared
+	Issue    string   `json:"issue,omitempty"`   // the Jira key once created
+	Case     string   `json:"case,omitempty"`    // the cases/ key once saved
 }
 
 type Design struct {
-	Source string        `json:"source"`
-	Model  string        `json:"model"`
-	Tokens int           `json:"tokens"`
-	Dir    string        `json:"dir"`
-	Needs  []Need        `json:"needs,omitempty"` // what the tester must supply, so nobody has to guess it
-	Drafts []DraftResult `json:"drafts"`
+	Source      string        `json:"source"`
+	Requirement string        `json:"requirement,omitempty"` // what the drafts are checked against, again on a recheck
+	Model       string        `json:"model"`
+	Tokens      int           `json:"tokens"`
+	Dir         string        `json:"dir"`
+	Needs       []Need        `json:"needs,omitempty"` // what the tester must supply, so nobody has to guess it
+	Drafts      []DraftResult `json:"drafts"`
 }
 
 // Need is one input the requirement depends on: a value from .env, a dropdown's options, or a table's exact title.
@@ -119,20 +125,30 @@ func crawlOptions(cr *Crawl) []crawlSelect {
 }
 
 const designRules = `You write manual test cases for a web app from a requirement.
-Write ONLY what the requirement states. If it does not say what happens in a situation (empty fields, errors, limits),
-write no case for that situation. Never contradict it.
+Write ONLY what the requirement and what the page is for state. If they do not say what happens in a situation (empty
+fields, errors, limits), write no case for that situation. Never contradict them. Each case covers a different workflow
+of the page (or a different outcome of one): never two cases that differ only in one value.
 Step 1 is always navigate, to the page the requirement is about: the precondition describes the state, the steps
 create it. Each step is one action, picked from a fixed list, with its target and value:
 - navigate: value = a path of the app (from the page list)
 - enter: target = only the field's name (e.g. "cuenta" for the field "Ingresa la cuenta", never the instruction), value = the text to type; if the requirement names a value as ENV:NAME, the value is that ENV:NAME token
 - select: target = the dropdown in plain English words (e.g. "store"), value = one of its options
 - click / verify_enabled / verify_disabled: target = the button's exact visible name
+- remember: only when a later page needs a value this case makes (e.g. the number of the order it creates): target = the
+  exact label or column header the page shows that value under, value = a NAME in capitals; a later step types it as [NAME]
+When the requirement goes from one page to another ("create an order and then charge it on ..."), that is ONE case:
+its steps go through each page in the order it says, and remember carries the value the first page makes to the next.
 Each expected result is one kind, picked from a fixed list:
 - disabled_then_enabled: target = a button, between = what the requirement says happens in between (e.g. "the order is added"); never empty
-- appears_in: target = the section heading where the processed order shows
+- text_shown: target = the exact text the page shows after the steps (a result, a status, a heading that what the page is for names)
+- field_shows: target = a field or dropdown this case typed into or picked from: it then shows that value
+- appears_in: only on a page that processes orders: target = the section heading where the processed order shows
 - control_visible: target = a button, tab or text box as its exact visible name (the page shows it)
 - empty_state_disappears / no_message: target = the exact visible text
 - error_shown: an error toast or alert is shown (no target)
+The page's fields usually come filled in already. Enter a field only when the case is about changing that value, and
+then only with a value from the requirement, what the page is for, or one of the .env names listed below as [NAME];
+never make up a variable name. A combobox (dropdown) is selected, never entered.
 Every value must come from the requirement or from a dropdown's options; never invent data.
 A value the test types or picks is written as [name] (e.g. [QA_CARD]), never the value itself: the name is a variable in the app's .env.
 Never write a file path or a placeholder value. If a case would need a file the requirement does not name, write no case for it.
@@ -140,9 +156,18 @@ A precondition is optional: leave it empty unless the requirement asks for a sta
 Each case has a short name, a precondition (the starting state), 2 to 8 steps and 1 to 3 expected results.`
 
 // vocabulary: what the model may refer to, from the crawl (paths, fields, buttons, dropdown options).
-func vocabulary(cr *Crawl) (string, map[string]bool) {
+// vocabulary: the elements the model may name. With a page (only), just that page's, and the other pages by path:
+// every page's elements make a long prompt that pulls the cases off the page they are about.
+func vocabulary(cr *Crawl, only ...string) (string, map[string]bool) {
 	var b strings.Builder
 	known := map[string]bool{}
+	want := map[string]bool{}
+	for _, o := range only {
+		if o != "" {
+			want[o] = true
+		}
+	}
+	var others []string
 	for _, p := range cr.Pages {
 		u, _ := url.Parse(p.URL)
 		path := "/"
@@ -150,12 +175,32 @@ func vocabulary(cr *Crawl) (string, map[string]bool) {
 			path = u.Path
 		}
 		known[strings.ToLower(path)] = true
+		if len(want) > 0 && !want[strings.ToLower(path)] {
+			if !slices.Contains(others, path) {
+				others = append(others, path)
+			}
+			for _, e := range p.Elements { // still known: a value from another page is not invented
+				for _, o := range e.Options {
+					known[strings.ToLower(o)] = true
+				}
+			}
+			continue
+		}
 		fmt.Fprintf(&b, "Page %s:\n", path)
 		for _, e := range p.Elements {
 			if e.Name == "" || e.Role == "link" || e.Role == "menuitem" {
 				continue
 			}
 			fmt.Fprintf(&b, "  %s %q", e.Role, e.Name)
+			if e.Role == "slider" {
+				b.WriteString(" (a slider: no step can set it, leave it as it is)")
+			}
+			switch { // where it is: a case must open that tab, or press that button, before it uses the control
+			case e.UnderButton != "":
+				fmt.Fprintf(&b, " (shown after clicking %q)", e.UnderButton)
+			case e.Under != "":
+				fmt.Fprintf(&b, " (on tab %q)", e.Under)
+			}
 			if len(e.Options) > 0 {
 				fmt.Fprintf(&b, " options: %s", strings.Join(e.Options, ", "))
 				for _, o := range e.Options {
@@ -164,6 +209,9 @@ func vocabulary(cr *Crawl) (string, map[string]bool) {
 			}
 			b.WriteString("\n")
 		}
+	}
+	if len(others) > 0 {
+		fmt.Fprintf(&b, "Other pages of the app: %s\n", strings.Join(others, ", "))
 	}
 	return b.String(), known
 }
@@ -247,12 +295,15 @@ func (c Config) askJSON(system, user string, maxTokens int, out any) (int, strin
 		}
 		total += r.Usage.Total
 		content := r.Choices[0].Message.Content
-		err = json.Unmarshal([]byte(closeJSON(content)), out)
+		err = json.NewDecoder(strings.NewReader(closeJSON(content))).Decode(out) // the first object; a stray "}" after it is not an answer
 		if err == nil {
 			return total, content, nil
 		}
 		if attempt == 1 {
-			return total, content, fmt.Errorf("the model's answer is not the agreed JSON, even after one retry (%v); its answer: %.500s", err, content)
+			bad := filepath.Join(c.Out, "design", "last-bad-answer.txt") // the whole answer, to read what broke
+			os.MkdirAll(filepath.Dir(bad), 0o755)
+			os.WriteFile(bad, []byte(content), 0o644)
+			return total, content, fmt.Errorf("the model's answer is not the agreed JSON, even after one retry (%v); whole answer in %s; it starts: %.300s", err, bad, content)
 		}
 		msgs = append(msgs, map[string]string{"role": "assistant", "content": content},
 			map[string]string{"role": "user", "content": fmt.Sprintf("That answer is not valid JSON (%v). Answer again with ONLY the JSON object.", err)})
@@ -282,6 +333,7 @@ func (m modelCase) draft() Draft {
 			"click":           `Click "` + t + `".`,
 			"verify_enabled":  `Verify "` + t + `" is enabled.`,
 			"verify_disabled": `Verify "` + t + `" is disabled.`,
+			"remember":        `Remember "` + t + `" as [` + strings.Trim(v, "[]") + `].`,
 		}[s.Action]
 		if line == "" { // outside the closed list (a model ignoring the schema): kept visible, and the gate rejects it
 			line = strings.TrimSpace(s.Action + " " + t + " " + v)
@@ -294,6 +346,8 @@ func (m modelCase) draft() Draft {
 			"disabled_then_enabled":  `"` + t + `" is disabled before ` + strings.TrimSpace(e.Between) + ` and enabled after.`,
 			"appears_in":             `After processing, the order appears in "` + t + `".`,
 			"control_visible":        `The page shows "` + t + `".`,
+			"text_shown":             `The page shows "` + t + `".`,
+			"field_shows":            `The "` + t + `" field shows the value entered.`,
 			"empty_state_disappears": `The "` + t + `" empty state disappears.`,
 			"no_message":             `No "` + t + `" message appears.`,
 			"error_shown":            "An error toast or alert is shown to the user.",
@@ -346,14 +400,18 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 	if cr == nil {
 		return d, fmt.Errorf("no crawl of %s yet: run hydra crawl --project %s first (the model may only use real elements)", c.App, c.Project)
 	}
-	vocab, known := vocabulary(cr)
+	_, known := vocabulary(cr, "")
 	envKeys := readEnvKeys(filepath.Join(c.Home, ".env"))
-	names, roles := elementNames(cr), elementRoles(cr)
-	start := pageNamed(requirement, known)
+	roles := elementRoles(cr)
+	pages := namedPages(requirement, known)
+	start := pageNamed(requirement, known) // one page: its spine holds the drafts; several: each page's purpose only
+	vocab, _ := vocabulary(cr, pages...)
 	spine, spineErr := c.loadSpine(start) // the page's described items; its open questions hold the cases
-	if start != "" && spineErr == nil {
-		if open := openQuestions(spine); len(open) > 0 {
-			return d, fmt.Errorf("held: %d question(s) on %s are not answered yet (%s): answer them on the draft page, or hydra design --project %s --page %s --answer %s=<choice>", len(open), start, open[0].Question, c.Project, start, open[0].ID)
+	for _, p := range pages {
+		if sp, err := c.loadSpine(p); err == nil {
+			if open := openQuestions(sp); len(open) > 0 {
+				return d, fmt.Errorf("held: %d question(s) on %s are not answered yet (%s): answer them on the draft page, or hydra design --project %s --page %s --answer %s=<choice>", len(open), p, open[0].Question, c.Project, p, open[0].ID)
+			}
 		}
 	}
 	existing := ""
@@ -373,26 +431,49 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 		observed = nil
 	}
 	existing += observed.prompt()
+	for _, p := range pages {
+		existing += resultsPrompt(c.loadResults(), p)
+	}
 	if start != "" && spineErr == nil {
 		existing += spinePrompt(spine)
 	}
-	existing += envPrompt(envKeys)
+	if start != "" && spineErr == nil {
+		existing += envPrompt(envFor(envKeys, requirement+pagePurpose(spine)+vocab))
+	} else if len(pages) > 0 {
+		existing += envPrompt(envFor(envKeys, requirement+c.pagesPurpose(pages)+vocab))
+	} else {
+		existing += envPrompt(envKeys)
+	}
 	if start == "" || spineErr != nil {
 		spine = Spine{} // no page, or no spine for it: nothing to hold the drafts to
 	}
-	pageEls, _ := pageElements(cr, start)
-	plan, ptokens := "", 0
-	if !c.PlainDrafts {
-		if plan, ptokens, err = c.askPlan(requirement, c.accessNote(), vocab, existing, max); err != nil {
-			d.Tokens = ptokens
+	asked := requirement + pagePurpose(spine) // what the page is for travels with the requirement, so it is read first
+	if len(pages) > 1 {
+		asked = requirement + c.pagesPurpose(pages)
+	}
+	var drafts []Draft
+	if len(pages) > 1 { // a flow across pages: the model drafts each page's part, code builds the one case
+		flow, tokens, err := c.draftFlow(requirement, pageMentions(requirement, known), cr, envKeys)
+		d.Tokens = tokens
+		if err != nil {
 			return d, err
 		}
-	}
-	d.Tokens = ptokens
-	drafts, tokens, err := c.askDrafts(requirement, c.accessNote(), vocab, existing, plan, max)
-	d.Tokens += tokens
-	if err != nil {
-		return d, err
+		drafts = []Draft{flow}
+	} else {
+		plan, ptokens := "", 0
+		if !c.PlainDrafts {
+			if plan, ptokens, err = c.askPlan(asked, c.accessNote(), vocab, existing, max); err != nil {
+				d.Tokens = ptokens
+				return d, err
+			}
+		}
+		d.Tokens = ptokens
+		var tokens int
+		drafts, tokens, err = c.askDrafts(asked, c.accessNote(), vocab, existing, plan, max)
+		d.Tokens += tokens
+		if err != nil {
+			return d, err
+		}
 	}
 	for i := range drafts { // the states the exploration observed, for the actions this draft takes
 		drafts[i].Expected = append(drafts[i].Expected, observed.expectationsFor(drafts[i].Steps, roles)...)
@@ -407,13 +488,94 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 			drafts[i].Precondition += " Data rule: " + rule + "."
 		}
 	}
-	stored, _ := c.loadCases() // siblings give the renderer its default values, as in the router
-	tmp, err := os.MkdirTemp("", "hydra-design-")
+	d.Requirement = requirement
+	if err := c.checkDrafts(&d, drafts); err != nil {
+		return d, err
+	}
+	d.Dir = filepath.Join(c.Out, "design", time.Now().Format("20060102-150405"))
+	return d, d.write()
+}
+
+// write: the run's design.json and one HTML per draft, in its folder.
+func (d Design) write() error {
+	if err := os.MkdirAll(d.Dir, 0o755); err != nil {
+		return err
+	}
+	for _, r := range d.Drafts {
+		os.WriteFile(filepath.Join(d.Dir, r.ID+".html"), []byte(draftHTML(r.Draft)), 0o644)
+	}
+	return writeJSON(filepath.Join(d.Dir, "design.json"), d)
+}
+
+// Recheck judges a person's edits to a run's drafts again, with the same checks and no model call. A saved draft keeps
+// its text and result. The run's folder is rewritten, so Save takes what passes now.
+func (c Config) Recheck(run string, drafts []Draft) (Design, error) {
+	d, err := c.LoadDesign(run)
 	if err != nil {
 		return d, err
 	}
+	if d.Requirement == "" {
+		return d, fmt.Errorf("this run was drafted before rechecking existed: draft again")
+	}
+	if len(drafts) != len(d.Drafts) {
+		return d, fmt.Errorf("the run has %d drafts, the edit sent %d", len(d.Drafts), len(drafts))
+	}
+	old := d.Drafts
+	for i, r := range old {
+		if r.Case != "" {
+			drafts[i] = r.Draft
+		}
+	}
+	if err := c.checkDrafts(&d, drafts); err != nil {
+		return d, err
+	}
+	for i, r := range old {
+		if r.Case != "" {
+			d.Drafts[i] = r
+		}
+	}
+	d.Dir = run
+	return d, d.write()
+}
+
+// checkDrafts judges drafts as they are written, the model's or a person's edit, with no model call. Each draft gets
+// the checks below, against d.Requirement, the crawl, the page's spine and the observed states.
+func (c Config) checkDrafts(d *Design, drafts []Draft) error {
+	requirement := d.Requirement
+	cr, err := c.crawlForSpine()
+	if err != nil {
+		return err
+	}
+	if cr == nil {
+		return fmt.Errorf("no crawl of %s yet: run hydra crawl --project %s first", c.App, c.Project)
+	}
+	_, known := vocabulary(cr, "")
+	envKeys := readEnvKeys(filepath.Join(c.Home, ".env"))
+	names, roles := elementNames(cr), elementRoles(cr)
+	pages := namedPages(requirement, known)
+	start := pageNamed(requirement, known)
+	spine, spineErr := c.loadSpine(start)
+	if start == "" || spineErr != nil {
+		spine = Spine{}
+	}
+	pageEls, _ := pageElements(cr, start)
+	observed := observedStates(c.Out, start)
+	if c.NoStates {
+		observed = nil
+	}
+	stored, _ := c.loadCases() // siblings give the renderer its default values, as in the router
+	tmp, err := os.MkdirTemp("", "hydra-design-")
+	if err != nil {
+		return err
+	}
 	defer os.RemoveAll(tmp)
-	low := strings.ToLower(requirement)
+	low := strings.ToLower(requirement + pagePurpose(spine))         // a case may come from the page's description as well
+	recorded := strings.ToLower(resultsText(c.loadResults(), pages)) // what real runs showed: results, not invented
+	first := start
+	if len(pages) > 1 {
+		low, first = strings.ToLower(requirement+c.pagesPurpose(pages)), pages[0]
+	}
+	d.Drafts = nil
 	seen := map[string]string{} // steps + expected -> the first draft that had them
 	for i, dr := range drafts {
 		for j, st := range dr.Steps { // "Navigate to Tarjetas" is the page /Tarjetas when the app has that page
@@ -421,9 +583,10 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 				dr.Steps[j] = "Navigate to `/" + m[1] + "`."
 			}
 		}
-		if start != "" && (len(dr.Steps) == 0 || !strings.HasPrefix(dr.Steps[0], "Navigate to ")) {
-			dr.Steps = append([]string{"Navigate to `" + start + "`."}, dr.Steps...) // where the requirement says it happens
+		if first != "" && (len(dr.Steps) == 0 || !strings.HasPrefix(dr.Steps[0], "Navigate to ")) {
+			dr.Steps = append([]string{"Navigate to `" + realPath(cr, first) + "`."}, dr.Steps...) // where the requirement says it happens
 		}
+		dr.Steps = openTabsByPage(dr.Steps, cr, first)
 		res := DraftResult{ID: fmt.Sprintf("DRAFT-%d", i+1), Draft: dr}
 		cs, err := ToCase(draftHTML(dr), res.ID, dr.Name, "en", "", "")
 		if err != nil {
@@ -442,18 +605,28 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 			seen[key] = res.ID
 		}
 		res.Problems = append(res.Problems, bad...)
+		sources := maps.Clone(envKeys) // a [NAME] comes from .env, or from a Remember step before it
 		for _, st := range dr.Steps {
-			res.Problems = append(res.Problems, unsourced(st, envKeys)...)
+			if m := rememberStep.FindStringSubmatch(st); m != nil {
+				sources[m[2]] = true
+				continue // a label the page shows after an action: a result, not a control of the crawl
+			}
+			res.Problems = append(res.Problems, unsourced(st, sources)...)
 			res.Problems = append(res.Problems, unmatched(st, names)...)
 			res.Problems = append(res.Problems, fieldClicks(st, roles)...)
 		}
 		res.Problems = append(res.Problems, offSpine(dr, spine, pageEls)...)
+		res.Problems = append(res.Problems, missedPages(dr.Steps, pages)...)
+		var expBad []string // about the expected results only: a first run can settle those (StepsOK)
+		if len(dr.Expected) > 3 {
+			expBad = append(expBad, fmt.Sprintf("%d expected results: keep the 1 to 3 that prove the result", len(dr.Expected)))
+		}
 		for _, ex := range dr.Expected {
-			res.Problems = append(res.Problems, unrequested(ex, low)...)
-			res.Problems = append(res.Problems, pressedOnly(ex, dr.Steps, low+" "+spineResults(spine))...)
-			res.Problems = append(res.Problems, observed.unobserved(ex)...)
+			expBad = append(expBad, unrequested(ex, low)...)
+			expBad = append(expBad, pressedOnly(ex, dr.Steps, low+" "+spineResults(spine)+" "+recorded)...)
+			expBad = append(expBad, observed.unobserved(ex)...)
 			if emptyBefore.MatchString(ex) {
-				res.Problems = append(res.Problems, fmt.Sprintf("%q: nothing says what happens in between: write the step that changes the state", ex))
+				expBad = append(expBad, fmt.Sprintf("%q: nothing says what happens in between: write the step that changes the state", ex))
 			}
 		}
 		for _, s := range cs.Steps {
@@ -468,7 +641,7 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 					res.Problems = append(res.Problems, fmt.Sprintf("step %s opens %q, which is not a page of the app (crawl)", s.N, m[1]))
 					continue
 				}
-				if envKeys[strings.Trim(m[1], "[]")] && strings.HasPrefix(m[1], "[") {
+				if sources[strings.Trim(m[1], "[]")] && strings.HasPrefix(m[1], "[") {
 					continue // a [NAME] the project .env defines: a variable, not a value the requirement must state
 				}
 				if !strings.Contains(low, v) && !known[v] {
@@ -489,50 +662,192 @@ func (c Config) Design(requirement, source string, max int) (Design, error) {
 			default:
 				test, _ := os.ReadFile(filepath.Join(r.bundleDir(res.ID), "tests", c.App, "test_"+token(res.ID)+".py"))
 				if n := strings.Count(string(test), "PENDIENTE: resultado esperado"); n > 0 {
-					res.Problems = append(res.Problems, fmt.Sprintf("%d expected result(s) would not be asserted", n))
+					expBad = append(expBad, fmt.Sprintf("%d expected result(s) would not be asserted", n))
 				}
 			}
 		}
+		res.StepsOK = len(res.Problems) == 0
+		res.Problems = append(res.Problems, expBad...)
 		res.OK = len(res.Problems) == 0
 		d.Drafts = append(d.Drafts, res)
 	}
-	d.Dir = filepath.Join(c.Out, "design", time.Now().Format("20060102-150405"))
-	for _, r := range d.Drafts {
-		os.MkdirAll(d.Dir, 0o755)
-		os.WriteFile(filepath.Join(d.Dir, r.ID+".html"), []byte(draftHTML(r.Draft)), 0o644)
+	return nil
+}
+
+// openTabs puts a click on a control's tab before the first step that uses it while another tab is open. The page
+// opens on whichever tab it chooses (SPDH on "Stub (autorizador)"), so a case that skips the click finds nothing.
+func openTabs(steps []string, els []CrawlElement) []string {
+	tabs := map[string]bool{}
+	for _, e := range els {
+		if e.Role == "tab" {
+			tabs[e.Name] = true
+		}
 	}
-	return d, writeJSON(filepath.Join(d.Dir, "design.json"), d)
+	usesOn := func(st string) string { // the tab of the control this step uses, if it has one
+		for _, e := range els {
+			if e.Under == "" || e.Name == "" || !tabs[e.Under] {
+				continue
+			}
+			for _, p := range []string{"Select " + e.Name + " `", "Enter " + e.Name + " `", `Click "` + e.Name + `"`, `Verify "` + e.Name + `"`} {
+				if strings.HasPrefix(st, p) {
+					return e.Under
+				}
+			}
+		}
+		return ""
+	}
+	var out []string
+	open := ""
+	for _, st := range steps {
+		if m := clickTarget.FindStringSubmatch(st); m != nil && tabs[m[1]] {
+			open = m[1]
+		} else if t := usesOn(st); t != "" && t != open {
+			out = append(out, `Click "`+t+`".`)
+			open = t
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+var clickTarget = regexp.MustCompile(`^Click "(.+)"\.?$`)
+
+// pagePurpose: the page's description in the person's own words: why the page exists and its workflows, which the
+// element list alone cannot say.
+func pagePurpose(s Spine) string {
+	if strings.TrimSpace(s.Description) == "" {
+		return ""
+	}
+	return "\n\nWhat this page is for (the person who knows it, in their words):\n" + strings.TrimSpace(s.Description)
 }
 
 // pageNamed: the one app path the requirement mentions ("" when it names none or several: then the model must say).
 func pageNamed(requirement string, known map[string]bool) string {
-	low := strings.ToLower(requirement)
-	if m := pageLine.FindStringSubmatch(low); m != nil && known[m[1]] {
-		return m[1]
+	if p := namedPages(requirement, known); len(p) == 1 {
+		return p[0]
 	}
-	var hits []string
+	return ""
+}
+
+// namedPages: the app pages the requirement mentions, in the order it mentions them. A page is named by its path
+// ("/cobro_ordenes") or, when its name has two words or more, by those words in order with up to two between
+// ("cobro de órdenes", "Generacion_Ordenes_BT").
+// shortcut: a one-word page (/Tarjetas) still needs its path; the bare word is too common to mean the page.
+func namedPages(requirement string, known map[string]bool) []string {
+	var out []string
+	for _, m := range pageMentions(requirement, known) {
+		out = append(out, m.Path)
+	}
+	return out
+}
+
+// pageMention: a page the requirement names, and where (a byte offset in plainKey(requirement)).
+type pageMention struct {
+	Path string
+	At   int
+}
+
+// pageMentions: namedPages, with where each is named, in that order.
+func pageMentions(requirement string, known map[string]bool) []pageMention {
+	if m := pageLine.FindStringSubmatch(strings.ToLower(requirement)); m != nil && known[m[1]] {
+		return []pageMention{{m[1], 0}}
+	}
+	folded := plainKey(requirement)
+	at := map[string]int{}
 	for k := range known {
-		if strings.HasPrefix(k, "/") && len(k) > 1 && strings.Contains(low, k) {
-			hits = append(hits, k)
+		if !strings.HasPrefix(k, "/") || len(k) < 2 {
+			continue
+		}
+		i := strings.Index(folded, plainKey(k))
+		words := strings.FieldsFunc(plainKey(k), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+		if len(words) >= 2 {
+			for j, w := range words {
+				words[j] = regexp.QuoteMeta(w)
+			}
+			re := regexp.MustCompile(`(?:^|[^a-z0-9])` + strings.Join(words, `(?:[^a-z0-9]+[a-z0-9]+){0,2}?[^a-z0-9]+`) + `(?:[^a-z0-9]|$)`)
+			if loc := re.FindStringIndex(folded); loc != nil && (i < 0 || loc[0] < i) {
+				i = loc[0]
+			}
+		}
+		if i >= 0 {
+			at[k] = i
 		}
 	}
-	found := ""
-	for _, k := range hits {
+	var out []string
+	for k := range at {
 		inside := false // "/cobro" is inside "/cobro_ordenes": only the longer one is named
-		for _, o := range hits {
+		for o := range at {
 			if o != k && strings.Contains(o, k) {
 				inside = true
 			}
 		}
-		if inside {
-			continue
+		if !inside {
+			out = append(out, k)
 		}
-		if found != "" {
-			return ""
-		}
-		found = k
 	}
-	return found
+	sort.Slice(out, func(a, b int) bool { return at[out[a]] < at[out[b]] || at[out[a]] == at[out[b]] && out[a] < out[b] })
+	ms := make([]pageMention, len(out))
+	for i, k := range out {
+		ms[i] = pageMention{k, at[k]}
+	}
+	return ms
+}
+
+// pagesPurpose: each named page's description, for a requirement that spans pages.
+func (c Config) pagesPurpose(pages []string) string {
+	var b strings.Builder
+	for _, p := range pages {
+		if sp, err := c.loadSpine(p); err == nil && strings.TrimSpace(sp.Description) != "" {
+			fmt.Fprintf(&b, "\n\nWhat %s is for (the person who knows it, in their words):\n%s", p, strings.TrimSpace(sp.Description))
+		}
+	}
+	return b.String()
+}
+
+var navigatePath = regexp.MustCompile("^Navigate to `(/[^`]*)`")
+var rememberStep = regexp.MustCompile(`^Remember "(.+?)" as \[([A-Za-z][A-Za-z0-9_]*)\]\.?$`)
+
+// missedPages: a requirement that goes through several pages is one case through all of them, in its order; two cases,
+// one per page, would never carry the first page's value to the next.
+func missedPages(steps []string, pages []string) []string {
+	if len(pages) < 2 {
+		return nil
+	}
+	i := 0
+	for _, st := range steps {
+		if m := navigatePath.FindStringSubmatch(st); m != nil && i < len(pages) && strings.EqualFold(m[1], pages[i]) {
+			i++
+		}
+	}
+	if i == len(pages) {
+		for _, st := range steps {
+			if rememberStep.MatchString(st) {
+				return nil
+			}
+		}
+		return []string{fmt.Sprintf("nothing carries a value from %s to the next page: record what its last click shows (explore.py --results) so Hydra can tell which value the next page types, or add a Remember step", pages[0])}
+	}
+	return []string{fmt.Sprintf("the requirement goes through %s in that order: one case visits them all, and remembers what the first page makes for the next", strings.Join(pages, " then "))}
+}
+
+// openTabsByPage: openTabs for each page the steps visit, each with that page's own controls.
+func openTabsByPage(steps []string, cr *Crawl, first string) []string {
+	var out, seg []string
+	page := first
+	flush := func() {
+		els, _ := pageElements(cr, page)
+		out = append(out, openTabs(seg, els)...)
+		seg = nil
+	}
+	for _, st := range steps {
+		if m := navigatePath.FindStringSubmatch(st); m != nil {
+			flush()
+			page = strings.ToLower(m[1])
+		}
+		seg = append(seg, st)
+	}
+	flush()
+	return out
 }
 
 var pageLine = regexp.MustCompile(`(?m)^\s*page:\s*(/\S*)`)
@@ -543,6 +858,27 @@ func envPrompt(envKeys map[string]bool) string {
 		return ""
 	}
 	return "Variables in the app's .env (a typed value is written as [NAME] with one of these exact names): " + strings.Join(sortedKeys(envKeys), ", ") + "\n"
+}
+
+// envFor: the .env names a word of which the page or the requirement uses. Offered every name, the model types one
+// that means nothing here (ORDER_NUMBER into an SPDH amount).
+// shortcut: words must match as written, so an English name (QA_CARD) is dropped on a Spanish page (Tarjeta) unless the
+// requirement names it; add per-app synonyms if that bites.
+func envFor(keys map[string]bool, text string) map[string]bool {
+	words := map[string]bool{}
+	for _, w := range tokens(text) {
+		words[w] = true
+	}
+	out := map[string]bool{}
+	for k := range keys {
+		for _, w := range tokens(strings.ReplaceAll(k, "_", " ")) {
+			if len(w) >= 3 && words[w] {
+				out[k] = true
+				break
+			}
+		}
+	}
+	return out
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -806,7 +1142,8 @@ func unsourced(step string, envKeys map[string]bool) []string {
 	for _, m := range bracketName.FindAllStringSubmatch(step, -1) {
 		if !envKeys[m[1]] {
 			hint := ""
-			if near := closest(sortedKeys(envKeys), m[1], 1); len(near) > 0 {
+			// only a name that shares a word: VAL1 is not a misspelt ORDER_NUMBER, ORDER_NUM_10 is
+			if near := closest(sortedKeys(envKeys), m[1], 1); len(near) > 0 && len(envFor(map[string]bool{near[0]: true}, strings.ReplaceAll(m[1], "_", " "))) > 0 {
 				hint = fmt.Sprintf(" (the .env has %s: did you mean [%s]?)", near[0], near[0])
 			}
 			out = append(out, fmt.Sprintf("%q: [%s] has no source: add %s to the project's .env%s", step, m[1], m[1], hint))
@@ -879,11 +1216,18 @@ const planRules = `You plan manual test cases for a web app from a requirement. 
 For each case, in a numbered list: its name; its starting state (only what the requirement or the app's access note says);
 each action in order, named with the exact names from the app's page list; each typed value written as [NAME]
 (a variable in the app's .env), never the value itself; each dropdown option is written as the option's own name from the page list; and the expected result. Do not invent names, values or pages.
-Every case comes from one sentence of the requirement: quote that sentence first, then the case. Write no case for behavior the
-requirement does not state (no reset, no second item, no error, unless the requirement says it). When the requirement says a
-Never write an error, message or result the requirement does not state. Never click a text box or dropdown: enter or select it. When the requirement says a
+First list the page's workflows, one line each: what a person comes to this page to do, from what the page is for and
+the requirement. Then plan the cases: each covers a different workflow, or a different outcome of one; never two cases that
+differ only in one value. Every case comes from one sentence of the requirement or of what the page is for: quote that
+sentence first, then the case. Write no case for behavior they do not state (no reset, no second item, no error, unless
+they say it). Never write an error, message or result they do not state. Never click a text box or dropdown: enter or select it; a combobox is selected, never entered. Fields usually come filled
+in: a case enters one only when it is about changing that value, with a value the requirement, what the page is for or
+the listed .env names give. When the requirement says a
 control is enabled or disabled, the expected result states that change (disabled before, enabled after), never only that the
-control exists. If the requirement needs something the page list does not show, write one line starting with "Missing:".`
+control exists. If the requirement needs something the page list does not show, write one line starting with "Missing:".
+When the requirement goes from one page to another ("create an order and then charge it on ..."), the whole chain is ONE
+workflow and ONE case: it visits each page in that order, and the value the first page makes (e.g. the new order's number,
+under its column or label in what a real run showed) is remembered as [NAME] and typed on the next page.`
 
 // askPlan: free text, no JSON. The model may reason here; its plan is a hint for askDrafts, which still must pass the checks.
 func (c Config) askPlan(requirement, access, vocab, existing string, max int) (string, int, error) {

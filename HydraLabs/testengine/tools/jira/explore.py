@@ -5,8 +5,12 @@ action. It never clicks a button: buttons write data, and they are only clicked 
       --value "Ingresa la cuenta=QA_CARD" --runs 3 --out <file>
 
 --value NAME=ENVNAME fills the text field NAME with the environment variable ENVNAME (read from the project .env).
+
+Recording a result (a person asks for it; it writes, once):
+  python3 explore.py --crawl <crawl.json> --path /Generacion_Ordenes_BT --base-url http://127.0.0.1:3000 \
+      --env <project>/.env --value "SKU 1=SKU" --click "Enviar 1 Orden" --allow-writes --results <appmap>/<App>.results.json
 """
-import argparse, json, os, sys
+import argparse, json, os, re, sys
 from urllib.parse import urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -87,6 +91,68 @@ def run_once(base_url, path, elements, values, clicks=()):
     return steps
 
 
+def observe(page):
+    """What the page shows: its text lines, its label-value rows and its tables' column headers."""
+    from render_pytest import COLUMNS_JS, ROWS_JS
+    return {"lines": page.evaluate("() => document.body.innerText.split('\\n').map(s => s.trim()).filter(Boolean)"),
+            "rows": page.evaluate(ROWS_JS, None), "columns": page.evaluate(COLUMNS_JS)}
+
+
+def result_of(before, after, path, step):
+    """What the last click made appear, in the shape drafts read (the project's results file). Long text and raw hex
+    change every run, so they are left out."""
+    seen, lines = set(before["lines"]), []
+    for l in after["lines"]:
+        if l not in seen and len(l) <= 120 and not re.fullmatch(r"[0-9a-fA-F\s]{12,}", l) and l not in lines:
+            lines.append(l)
+    old = {(r["label"], r["value"]) for r in before["rows"]}
+    return {"page": path, "after": step, "lines": lines[:150],
+            "rows": [r for r in after["rows"] if (r["label"], r["value"]) not in old][:150],
+            "columns": [c for c in after["columns"] if c not in before["columns"]], "confirmed": []}
+
+
+def merge_result(results_path, entry):
+    """One result per page and step: a newer recording of the same click replaces the older one."""
+    try:
+        with open(results_path, encoding="utf-8") as f:
+            rs = json.load(f) or []
+    except (OSError, ValueError):
+        rs = []
+    rs = [entry] + [r for r in rs if not (r.get("page", "").lower() == entry["page"].lower() and r.get("after") == entry["after"])]
+    os.makedirs(os.path.dirname(os.path.abspath(results_path)), exist_ok=True)
+    with open(results_path, "w", encoding="utf-8") as f:
+        json.dump(rs, f, ensure_ascii=False, indent=2)
+
+
+def record_result(base_url, path, values, clicks, settle_s=240):
+    """Fill the given fields, press the buttons in order, and return what appeared after the last one. Runs once: every
+    run really writes (creates an order, sends a message)."""
+    import time
+    from playwright.sync_api import sync_playwright
+    from render_pytest import BUSY, FAILED
+    # only what the click added counts: an old history row (another run's error or progress) says nothing about this one
+    busy = lambda v, old: (any(re.search(BUSY, l, re.I) for l in v["lines"] if l not in old)
+                           and not any(re.search(FAILED, l, re.I) for l in v["lines"] if l not in old))
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(base_url.rstrip("/") + path)
+        page.wait_for_load_state("networkidle")
+        for name, value in values.items():
+            page.get_by_role("textbox", name=name, exact=True).first.fill(value)
+        for name in clicks[:-1]:
+            page.get_by_role("button", name=name, exact=True).first.click()
+        before = observe(page)
+        page.get_by_role("button", name=clicks[-1], exact=True).first.click()
+        after, still, end = observe(page), 0, time.time() + settle_s
+        while (still < 4 or busy(after, set(before["lines"]))) and time.time() < end:  # until the page stops changing and stops processing
+            time.sleep(0.5)
+            now = observe(page)
+            still, after = (still + 1, now) if now == after else (0, now)
+        browser.close()
+    return result_of(before, after, path, f'Click "{clicks[-1]}".')
+
+
 def _snap(page, controls, snapshot):
     # the plugin's snapshot reads a module-level list; set it to this page's controls, then read it
     import discover_states
@@ -104,7 +170,8 @@ def main():
     ap.add_argument("--click", action="append", default=[], help="a button to click, in order (writes data)")
     ap.add_argument("--allow-writes", action="store_true", help="required with --click")
     ap.add_argument("--runs", type=int, default=3)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--results", default="", help="with --click: run once and record what the last click shows into this results file")
+    ap.add_argument("--out", default="")
     a = ap.parse_args()
     env = discover.load_env(os.path.dirname(a.env)) if a.env else {}
     values = {}
@@ -113,6 +180,15 @@ def main():
         values[name] = env.get(var) or os.environ.get(var, "")
     if a.click and not (a.allow_writes and writes_allowed(a.base_url)):
         sys.exit("refused: --click writes data; it needs --allow-writes and a local or QA/dev/preprod host, got " + a.base_url)
+    if a.results:
+        if not a.click:
+            sys.exit("--results needs --click: the button whose result is recorded")
+        entry = record_result(a.base_url, a.path, values, a.click)
+        merge_result(a.results, entry)
+        print(json.dumps(entry, ensure_ascii=False, indent=2))
+        return
+    if not a.out:
+        sys.exit("--out is required (or --results with --click)")
     elements = page_elements(a.crawl, a.path)
     runs = [transitions_of(run_once(a.base_url, a.path, elements, values, a.click)) for _ in range(a.runs)]
     kept = discover.gate(runs, need=a.runs)

@@ -125,3 +125,12 @@ def test_a_count_playwright_disagrees_with_leaves_the_control_shared():
     got = annotate(els("Ver", "Ver"), FakePage({'role=button[name="Ver"]': 3}))  # a hidden or looser match: the index would be wrong
     assert [e["unique"] for e in got] == [False, False] and ">>" not in got[0]["locator"]
     assert [e["unique"] for e in annotate(els("Ver", "Ver"))] == [False, False]  # no page: nothing to check against
+
+
+class UnstableIdTest(__import__("unittest").TestCase):
+    def test_react_use_id_is_not_trusted(self):
+        from crawl import UNSTABLE_ID
+        for bad in (":R6qmjb77rmj6:-form-item", ":r1:", "«r3»", "radix-:r2:-trigger"):
+            self.assertTrue(UNSTABLE_ID.search(bad), bad)
+        for good in ("orderNumber", "name", "sku-1"):
+            self.assertFalse(UNSTABLE_ID.search(good), good)

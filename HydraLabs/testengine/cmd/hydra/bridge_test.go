@@ -203,3 +203,31 @@ func TestARepeatedControlResolvesToItsFirstCopy(t *testing.T) {
 		t.Fatal("copies of two different controls are not one repeated control")
 	}
 }
+
+func TestAButtonWhoseNameHasAStopWordIsAnExactMatch(t *testing.T) {
+	cr := &Crawl{}
+	btn := func(name string) CrawlElement {
+		return CrawlElement{Role: "button", Name: name, Stable: true, Locator: `role=button[name="` + name + `"]`}
+	}
+	cr.Pages = append(cr.Pages, struct {
+		URL      string
+		Elements []CrawlElement
+	}{Elements: []CrawlElement{btn("Iniciar stub (ser el issuer)"), btn("Detener stub"), btn("Orden A")}})
+	b := &Bridge{Crawl: cr}
+	if el, ok := b.Resolve("button", "Iniciar stub (ser el issuer)", ""); !ok || el.Name != "Iniciar stub (ser el issuer)" {
+		t.Fatalf(`"el" is a word of the name as well as of the step: %+v %v`, el, ok)
+	}
+	if _, ok := b.Resolve("button", "orden", ""); ok {
+		t.Fatal(`"Orden A" is another button than "orden"`)
+	}
+}
+
+// A cached locator on a React-generated id is dropped on load, so the bridge resolves it again from the crawl.
+func TestGeneratedIDLocatorsAreForgotten(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "learned.json")
+	writeJSON(p, map[string]any{"locators": map[string]string{"A": "#:R6qmjb77rmj6:-form-item", "B": "#orderNumber", "C": `role=textbox[name="SKU 1"]`}})
+	c := loadConfirmed(p)
+	if _, bad := c.Locators["A"]; bad || c.Locators["B"] != "#orderNumber" || c.Locators["C"] == "" {
+		t.Fatalf("%v", c.Locators)
+	}
+}

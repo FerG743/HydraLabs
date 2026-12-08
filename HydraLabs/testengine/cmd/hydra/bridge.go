@@ -152,6 +152,7 @@ func pageOf(rawURL string) string {
 func (b *Bridge) Resolve(role, want, page string) (el CrawlElement, ok bool) {
 	var full, exact, near []CrawlElement // exact: the same words and nothing more ("Enviar" is not "Enviar 1 Orden")
 	seen := map[string]bool{}
+	words := len(wordRe.FindAllString(fold(want), -1)) // every word, "el" too: the name is counted the same way
 	for _, pg := range b.Crawl.Pages {
 		if page != "" && pageOf(pg.URL) != page { // another page's "Enviar" is not this one
 			continue
@@ -164,7 +165,7 @@ func (b *Bridge) Resolve(role, want, page string) (el CrawlElement, ok bool) {
 			if n > 0 && g == n {
 				full = append(full, e)
 				seen[e.Locator] = true
-				if len(wordRe.FindAllString(fold(e.Name), -1)) == n { // every word counts here: "Orden A" is not "orden"
+				if len(wordRe.FindAllString(fold(e.Name), -1)) == words { // every word counts here: "Orden A" is not "orden"
 					exact = append(exact, e)
 				}
 			} else if g > 0 {
@@ -262,12 +263,19 @@ func (b *Bridge) Run(locatorsPy string, already Confirmed) (Confirmed, []string,
 	return out, left, nil
 }
 
+var generatedID = regexp.MustCompile(`^#[^\s\[]*[:«»]`)
+
 func loadConfirmed(path string) Confirmed {
 	c := Confirmed{Locators: map[string]string{}, Widgets: map[string]string{}}
 	if b, err := os.ReadFile(path); err == nil {
 		json.Unmarshal(b, &c)
 		if c.Locators == nil {
 			c.Locators = map[string]string{}
+		}
+		for k, v := range c.Locators { // a React useId (#:R6q..:-form-item) is not valid CSS and changes per build: resolve it again
+			if generatedID.MatchString(v) {
+				delete(c.Locators, k)
+			}
 		}
 		if c.Widgets == nil {
 			c.Widgets = map[string]string{}

@@ -126,6 +126,9 @@ def run(out_dir, token, base_url, allow_writes=False, headed=False, shots_dir=No
                 browser.close()
     finally:
         sys.path.remove(work)
+        seen = os.path.join(work, "observed.json")  # a to-confirm run's record: the board reads it from the bundle
+        if os.path.exists(seen):
+            shutil.copy(seen, os.path.join(out_dir, "observed.json"))
         shutil.rmtree(work, ignore_errors=True)
     return result
 

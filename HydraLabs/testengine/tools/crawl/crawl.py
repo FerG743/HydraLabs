@@ -23,7 +23,7 @@ from playwright.sync_api import sync_playwright
 
 AVOID = re.compile(r"logout|log-out|signout|sign-out|salir|cerrar.?sesi|delete|eliminar|borrar|remove", re.I)
 GENERATED_PART = re.compile(r"[0-9A-Z]{20,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}|\d{5,}")  # ULID, UUID, db ids in a testid
-UNSTABLE_ID = re.compile(r"^(radix-|:r|react-|headlessui-|mui-|\d)|\d{4,}")  # generated ids change between loads
+UNSTABLE_ID = re.compile(r"^(radix-|react-|headlessui-|mui-|\d)|[:«»]|\d{4,}")  # generated ids (React useId :R..: or «r..») change between builds
 
 EXTRACT = """() => {
   const sel = 'a[href],button,input,select,textarea,[role=combobox],[role=tab],[role=checkbox],[role=switch],[role=radio],[role=menuitem],[role=option],[role=link],[role=button]';
@@ -39,12 +39,21 @@ EXTRACT = """() => {
     const wl = e.closest('label'); if (wl && wl.innerText.trim()) return wl.innerText.trim();
     return '';
   };
+  // a typed field's value is what it holds, never its name ("0002"); only a button-like input is named by its value
+  const valueName = e => e.tagName === 'INPUT' && ['button','submit','reset'].includes(e.type) ? e.value : '';
   const nameOf = e => ownName(e) ||
-    (e.getAttribute('placeholder') || e.innerText || e.getAttribute('title') || e.getAttribute('alt') || e.value || '').trim().replace(/\\s+/g,' ').slice(0,80);
+    (e.getAttribute('placeholder') || e.innerText || e.getAttribute('title') || e.getAttribute('alt') || valueName(e) || '').trim().replace(/\\s+/g,' ').slice(0,80);
   // a field whose <label> sits right before it but is not attached (no for=): the label, not its current value, names it
   const nearLabel = (e, role) => {
     const p = e.previousElementSibling, control = ['INPUT','SELECT','TEXTAREA'].includes(e.tagName) || role === 'combobox';
     return control && !ownName(e) && p && p.tagName === 'LABEL' && !p.htmlFor ? p.innerText.trim().replace(/\\s+/g,' ').slice(0,80) : '';
+  };
+  // a field captioned by the small text right after it (<input><div>Numero_Tienda (BCD, 4 hex)</div>): that text names it
+  const caption = (e, role) => {
+    const n = e.nextElementSibling, typed = ['INPUT','TEXTAREA'].includes(e.tagName) && role !== 'button';
+    if (!typed || ownName(e) || e.getAttribute('placeholder') || !n || n.matches(sel) || n.querySelector(sel)) return '';
+    const t = (n.innerText || '').trim().replace(/\\s+/g,' ');
+    return t.length > 0 && t.length <= 80 ? t : '';
   };
   const out = [];
   document.querySelectorAll(sel).forEach(e => {
@@ -52,9 +61,9 @@ EXTRACT = """() => {
     const tag = e.tagName; let role = e.getAttribute('role') || implicit[tag];
     if (tag === 'INPUT') role = e.getAttribute('role') || itype[e.type] || 'textbox';
     const b = e.getBoundingClientRect();
-    const near = nearLabel(e, role);
-    out.push({rect: {x: b.left + scrollX, y: b.top + scrollY, w: b.width, h: b.height}, tag: tag.toLowerCase(), role: role || null, name: near || nameOf(e), id: e.id || null,
-      byLabel: near ? true : undefined,
+    const near = nearLabel(e, role), cap = near ? '' : caption(e, role);
+    out.push({rect: {x: b.left + scrollX, y: b.top + scrollY, w: b.width, h: b.height}, tag: tag.toLowerCase(), role: role || null, name: near || cap || nameOf(e), id: e.id || null,
+      byLabel: near ? true : undefined, byCaption: cap ? true : undefined,
       testid: e.getAttribute('data-testid') || e.getAttribute('data-test') || e.getAttribute('data-qa') || null,
       type: e.getAttribute('type'), placeholder: e.getAttribute('placeholder'), href: e.getAttribute('href'),
       disabled: e.disabled === true || e.getAttribute('aria-disabled') === 'true',
@@ -167,6 +176,9 @@ def best_locator(el):
             return f'xpath=//label[normalize-space(.)="{el["name"]}"]/following-sibling::*[1][{target}]', "label", True
         target = el["tag"] if el["tag"] in ("input", "select", "textarea") else f'[role={el["role"]}]'
         return f'label:text-is("{el["name"].replace(chr(34), chr(92) + chr(34))}") + {target}', "label", True
+    if el.get("byCaption") and not ('"' in el["name"] and "'" in el["name"]):  # no accessible name: reach it through the caption
+        q = "'" if '"' in el["name"] else '"'  # XPath has no escapes: quote with the mark the caption does not use
+        return f'xpath=//{el["tag"]}[following-sibling::*[1][normalize-space(.)={q}{el["name"]}{q}]]', "caption", True
     if el["role"] and el["name"]:
         return f'role={el["role"]}[name="{el["name"].replace(chr(34), chr(92) + chr(34))}"]', "role+name", True
     if el["testid"]:  # only a testid with a record id in it: works here, not after a data reset or in another environment

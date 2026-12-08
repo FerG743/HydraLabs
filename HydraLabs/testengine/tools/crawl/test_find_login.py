@@ -101,3 +101,24 @@ def test_a_field_is_named_by_the_unattached_label_next_to_it(page):
         assert page.locator(loc).get_attribute("role") == ("combobox" if role == "combobox" else None) or role == "textbox"
     assert best_locator(els["Cuenta"])[0] == "#c"  # an attached label: the element's own id stays first
     assert "Ver ayuda" in els and not els["Ver ayuda"].get("byLabel")  # a plain button is not a field: its own text names it
+
+
+CAPTIONED = """<div class=row><div><input maxlength=4 value=0002><div>Numero_Tienda <span>(BCD, 4 hex)</span></div></div>
+<div><input maxlength=2 value=01><div>Reservado_Boleta</div></div>
+<div><input maxlength=4 value=00000><div>Plan_Credito · "00000"</div></div><div><input value=bare></div><input type=submit value=Guardar></div>"""
+
+
+def test_a_field_is_named_by_its_caption_never_by_its_value(page):
+    from crawl import EXTRACT, best_locator
+    page.set_content(CAPTIONED)
+    els = page.evaluate(EXTRACT)
+    names = [e["name"] for e in els]
+    assert "Numero_Tienda (BCD, 4 hex)" in names and "Reservado_Boleta" in names, names
+    assert not {"0002", "01", "bare"} & set(names), names  # what a field holds changes: it is never its name
+    assert "Guardar" in names  # a submit input is named by its value: that is its visible label
+    for e in els:
+        if e.get("byCaption"):
+            loc, strategy, stable = best_locator(e)
+            assert strategy == "caption" and stable and page.locator(loc).count() == 1, (e["name"], loc)
+            assert page.locator(loc).get_attribute("maxlength") in ("4", "2")
+    assert 'Plan_Credito · "00000"' in names  # a caption with double quotes is reached too

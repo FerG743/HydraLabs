@@ -35,7 +35,10 @@ type CrawlElement struct {
 	UnderButton                            string   `json:"under_button,omitempty"` // the button whose panel showed it (e.g. Configurar servidor)
 	ShownWhen                              []string `json:"shown_when,omitempty"`   // the dropdown options that show it (it is not on the page otherwise)
 	HiddenWhen                             []string `json:"hidden_when,omitempty"`  // the dropdown options that hide it
+	Pic                                    string   `json:"pic,omitempty"`          // the element alone (crawl/shots/)
+	Rect                                   *Rect    `json:"rect,omitempty"`         // its box on the page's clean picture
 }
+type Rect struct{ X, Y, W, H int }
 type Crawl struct {
 	Pages []struct {
 		URL      string
@@ -310,13 +313,12 @@ func (c Config) confirmed() Confirmed {
 
 // bridge learns from the crawl; returns whether anything new was confirmed, the tokens the model spent, and what is left.
 func (c Config) bridge(locatorsPy string) (changed bool, tokens int, left []string, err error) {
-	raw, e := os.ReadFile(c.crawlPath())
-	if e != nil {
-		return false, 0, nil, nil // no crawl yet: the guesses stand, T3 can still explore
+	cr, err := c.loadCrawl() // with the locators a person set on the Data tab
+	if err != nil {
+		return false, 0, nil, err
 	}
-	cr := &Crawl{}
-	if err := json.Unmarshal(raw, cr); err != nil {
-		return false, 0, nil, fmt.Errorf("%s: %w", c.crawlPath(), err)
+	if cr == nil {
+		return false, 0, nil, nil // no crawl yet: the guesses stand, T3 can still explore
 	}
 	b := &Bridge{Crawl: cr, Extra: c.Synonyms}
 	if c.Model != "" && c.LMURL != "" {

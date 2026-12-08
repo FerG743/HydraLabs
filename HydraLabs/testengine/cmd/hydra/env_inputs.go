@@ -108,6 +108,63 @@ func (c Config) saveEnvValue(name, value string) error {
 	return err
 }
 
+// secretName: a variable that holds a credential; the board never shows its value.
+var secretName = regexp.MustCompile(`(?i)pass|pwd|token|secret|key|clave`)
+
+// envValues: the .env values of the names a draft uses, for the board to show and change. A credential's value is
+// left out (Secret), and a name not in .env has Set false.
+type envValue struct {
+	Set    bool   `json:"set"`
+	Value  string `json:"value,omitempty"`
+	Secret bool   `json:"secret,omitempty"`
+}
+
+func (c Config) envValues(names []string) map[string]envValue {
+	b, _ := os.ReadFile(filepath.Join(c.Home, ".env"))
+	have := map[string]string{}
+	for _, line := range strings.Split(string(b), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && !strings.HasPrefix(k, "#") {
+			have[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	out := map[string]envValue{}
+	for _, n := range names {
+		v, ok := have[n]
+		switch {
+		case !ok:
+			out[n] = envValue{}
+		case secretName.MatchString(n):
+			out[n] = envValue{Set: true, Secret: true}
+		default:
+			out[n] = envValue{Set: true, Value: v}
+		}
+	}
+	return out
+}
+
+// changeEnvValue sets a name already in .env to a new value, in place (its line keeps its position; comments and
+// other lines are untouched). A name not there yet is added, as saveEnvValue does.
+func (c Config) changeEnvValue(name, value string) error {
+	if !envNameOK.MatchString(name) {
+		return fmt.Errorf("%q is not a variable name: use capitals, digits and underscores, like QA_CARD", name)
+	}
+	if strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("a value has to be one line")
+	}
+	path := filepath.Join(c.Home, ".env")
+	b, err := os.ReadFile(path)
+	if err != nil || !readEnvKeys(path)[name] {
+		return c.saveEnvValue(name, value)
+	}
+	lines := strings.Split(string(b), "\n")
+	for i, line := range lines {
+		if k, _, ok := strings.Cut(strings.TrimSpace(line), "="); ok && strings.TrimSpace(k) == name {
+			lines[i] = name + "=" + value
+		}
+	}
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600)
+}
+
 // pagePath: the path of a crawled page's URL ("http://host/Tarjetas" -> "/Tarjetas").
 func pagePath(rawURL string) string {
 	if i := strings.Index(rawURL, "://"); i >= 0 {

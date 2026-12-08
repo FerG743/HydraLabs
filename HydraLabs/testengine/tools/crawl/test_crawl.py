@@ -2,7 +2,7 @@
 import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from crawl import annotate, best_locator, path_under  # noqa: E402
+from crawl import annotate, best_locator, path_under, remeasure  # noqa: E402
 
 
 def b(**k):
@@ -134,3 +134,13 @@ class UnstableIdTest(__import__("unittest").TestCase):
             self.assertTrue(UNSTABLE_ID.search(bad), bad)
         for good in ("orderNumber", "name", "sku-1"):
             self.assertFalse(UNSTABLE_ID.search(good), good)
+
+
+def test_boxes_are_measured_again_as_the_page_stands_now():
+    els = [{"tag": "button", "role": "button", "name": "Ver", "id": None, "rect": {"x": 0, "y": 10, "w": 5, "h": 5}},
+           {"tag": "button", "role": "button", "name": "Ver", "id": None, "rect": {"x": 0, "y": 20, "w": 5, "h": 5}},
+           {"tag": "input", "role": "textbox", "name": "Puerto", "id": None, "rect": {"x": 1, "y": 1, "w": 5, "h": 5}}]
+    fresh = [{"tag": "button", "role": "button", "name": "Ver", "id": None, "rect": {"x": 0, "y": 900, "w": 5, "h": 5}},
+             {"tag": "button", "role": "button", "name": "Ver", "id": None, "rect": {"x": 0, "y": 950, "w": 5, "h": 5}}]
+    remeasure(els, fresh)
+    assert [e["rect"]["y"] for e in els] == [900, 950, 0] and els[2]["rect"]["w"] == 0

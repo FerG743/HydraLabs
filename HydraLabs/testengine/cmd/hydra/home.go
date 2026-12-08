@@ -56,13 +56,13 @@ func copyFile(src, dst string) error {
 	return os.WriteFile(dst, b, 0o644)
 }
 
-// seedWorking: on a fresh clone the working copies of the crawl and the learned locators are missing; the committed
-// ones are the starting point (so nothing has to be crawled or asked of the model again).
+// seedWorking: on a fresh clone the working copies of the crawl, the learned locators and the recorded results are
+// missing; the committed ones are the starting point (so nothing has to be crawled, recorded or asked of the model again).
 func (c Config) seedWorking() {
 	if c.Home == "" {
 		return
 	}
-	for _, p := range [][2]string{{c.durable("crawl", "crawl.json"), c.crawlPath()}, {c.durable("locators", "learned.json"), c.learnedPath()}} {
+	for _, p := range [][2]string{{c.durable("crawl", "crawl.json"), c.crawlPath()}, {c.durable("locators", "learned.json"), c.learnedPath()}, {c.durable("results", "results.json"), c.resultsPath()}} {
 		if !fileExists(p[1]) && fileExists(p[0]) {
 			copyFile(p[0], p[1])
 		}
@@ -95,7 +95,7 @@ func (c Config) requireHome() error {
 }
 
 // stageDurable copies what a delivery should carry into the repo's hydra/ folder and returns the paths to commit:
-// the learned locators and the Jira text each delivered test came from.
+// the learned locators, the recorded results and the Jira text each delivered test came from.
 func (c Config) stageDurable(repo string, keys []string) ([]string, error) {
 	var paths []string
 	if fileExists(c.learnedPath()) {
@@ -103,6 +103,12 @@ func (c Config) stageDurable(repo string, keys []string) ([]string, error) {
 			return nil, err
 		}
 		paths = append(paths, "hydra/locators")
+	}
+	if fileExists(c.resultsPath()) { // what real runs showed: multi-page drafting reads it to carry a value between pages
+		if err := copyFile(c.resultsPath(), filepath.Join(repo, "hydra", "results", "results.json")); err != nil {
+			return nil, err
+		}
+		paths = append(paths, "hydra/results")
 	}
 	n := 0
 	for _, k := range keys {

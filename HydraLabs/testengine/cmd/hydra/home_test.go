@@ -40,7 +40,11 @@ func TestAFreshCloneIsSeededFromTheCommittedFiles(t *testing.T) {
 	c := Config{Home: home, App: "App", AppMap: filepath.Join(home, "hydra", "out", "appmap")}
 	os.MkdirAll(filepath.Join(home, "hydra", "locators"), 0o755)
 	os.WriteFile(c.durable("locators", "learned.json"), []byte(`{"locators":{"A":"#a"}}`), 0o644)
+	writeJSON(c.durable("results", "results.json"), []pageResult{{Page: "/Generacion_Ordenes_BT", Columns: []string{"Orden Generada"}}})
 	c.seedWorking()
+	if rs := c.loadResults(); len(rs) != 1 || rs[0].Columns[0] != "Orden Generada" {
+		t.Fatalf("working results not seeded: %+v", rs)
+	}
 	if b, err := os.ReadFile(c.learnedPath()); err != nil || !strings.Contains(string(b), "#a") {
 		t.Fatalf("working learned file not seeded: %v", err)
 	}
@@ -76,15 +80,16 @@ func TestDeliveryCarriesLearnedLocatorsAndTheCaseText(t *testing.T) {
 	c := Config{Home: home, Out: out, App: "App", AppMap: filepath.Join(out, "appmap"), Python: "python3", ToolsDir: "../../tools/jira"}
 	os.MkdirAll(c.AppMap, 0o755)
 	os.WriteFile(c.learnedPath(), []byte(`{"locators":{"A":"#a"}}`), 0o644)
+	writeJSON(c.resultsPath(), []pageResult{{Page: "/x", After: `Click "Enviar".`}})
 	writeJSON(filepath.Join(c.caseDir(), "ABC-1.case.json"), map[string]any{"id": "ABC-1", "name": "TC-1 - Login", "language": "en",
 		"steps": []map[string]string{{"n": "1", "action": "Click `Entrar`."}}, "expected": []map[string]string{{"text": "The home page shows."}}})
 	writeJSON(filepath.Join(home, "hydra", "cases", "ABC-0.case.json"), map[string]any{"id": "ABC-0", "name": "TC-0 - Old", "language": "en",
 		"steps": []map[string]string{{"n": "1", "action": "Open the app."}}, "expected": []map[string]string{}}) // delivered before features existed
 	paths, err := c.stageDurable(home, []string{"ABC-1", "ABC-NOPE"})
-	if err != nil || strings.Join(paths, ",") != "hydra/locators,hydra/cases" {
+	if err != nil || strings.Join(paths, ",") != "hydra/locators,hydra/results,hydra/cases" {
 		t.Fatalf("%v %v", paths, err)
 	}
-	for _, f := range []string{"hydra/locators/learned.json", "hydra/cases/ABC-1.case.json", "hydra/cases/ABC-0.feature"} {
+	for _, f := range []string{"hydra/locators/learned.json", "hydra/results/results.json", "hydra/cases/ABC-1.case.json", "hydra/cases/ABC-0.feature"} {
 		if !fileExists(filepath.Join(home, f)) {
 			t.Errorf("missing %s", f)
 		}

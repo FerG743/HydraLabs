@@ -659,9 +659,10 @@ function needsHTML(needs){
   }).join('')+'</ul></details>';
 }
 async function save(ids){
-  if(!run)return; $('save').disabled=true; $('out').innerHTML='<p><small>saving and automating the cases…</small></p>';
+  if(!run)return;
+  const confirm=[...document.querySelectorAll('input.conf:checked')].map(b=>b.dataset.id); // read before the cards are cleared
+  $('save').disabled=true; $('out').innerHTML='<p><small>saving and automating the cases…</small></p>';
   try{
-    const confirm=[...document.querySelectorAll('input.conf:checked')].map(b=>b.dataset.id);
     const j=await post('api/save',ids?{run:run,ids:ids,confirm:confirm}:{run:run,confirm:confirm});
     if(!j.keys||!j.keys.length){ $('msg').textContent='Nothing to save: every passing draft is saved already.'; $('out').innerHTML=''; return }
     $('msg').textContent='Saved to cases/: '+j.keys.join(', ')+'.'; loadRuns(run);
